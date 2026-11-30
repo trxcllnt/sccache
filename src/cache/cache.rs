@@ -991,6 +991,7 @@ impl From<config::cache::Webdav> for StorageBuilder {
             token,
             username,
             rw_mode,
+            disable_create_dir,
             ..
         } = config;
 
@@ -1006,6 +1007,7 @@ impl From<config::cache::Webdav> for StorageBuilder {
                     username.as_deref(),
                     password.as_deref(),
                     token.as_deref(),
+                    disable_create_dir,
                 )
                 .map(|storage| Arc::new(RemoteStorage::new(storage, basedirs)) as Arc<dyn Storage>)
                 .map_err(|err| anyhow!("create webdav cache failed: {err:?}"))

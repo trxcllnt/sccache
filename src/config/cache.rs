@@ -1082,6 +1082,10 @@ pub struct Webdav {
     pub token: Option<String>,
     #[serde(default)]
     pub rw_mode: CacheMode,
+    /// Skip PROPFIND/MKCOL calls before writes, for servers (e.g. Nexus raw
+    /// repositories) that only implement GET/HEAD/PUT/DELETE.
+    #[serde(default)]
+    pub disable_create_dir: bool,
 }
 
 impl Webdav {
@@ -1094,6 +1098,7 @@ impl Webdav {
             password: Default::default(),
             token: Default::default(),
             rw_mode: Default::default(),
+            disable_create_dir: Default::default(),
         }
     }
 }

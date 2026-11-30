@@ -682,7 +682,11 @@ mod test {
             cache: vec![
                 COS::from_bucket("cos").into(),
                 OSS::from_bucket("oss").into(),
-                Webdav::from_endpoint("http://webdav:1234").into(),
+                Webdav {
+                    disable_create_dir: true,
+                    ..Webdav::from_endpoint("http://webdav:1234")
+                }
+                .into(),
                 Azure {
                     auth: AzureAuth::SharedKey {
                         connection_string: "connection-string".into(),
@@ -769,7 +773,10 @@ mod test {
                     ]
                 }
                 Cache::Webdav(c) => {
-                    vec![("SCCACHE_WEBDAV_ENDPOINT", c.endpoint.as_str())]
+                    vec![
+                        ("SCCACHE_WEBDAV_ENDPOINT", c.endpoint.as_str()),
+                        ("SCCACHE_WEBDAV_DISABLE_CREATE_DIR", "true"),
+                    ]
                 }
                 Cache::OSS(c) => vec![("SCCACHE_OSS_BUCKET", c.bucket.as_str())],
                 Cache::COS(c) => vec![("SCCACHE_COS_BUCKET", c.bucket.as_str())],
@@ -902,6 +909,7 @@ mod test {
             username = "webdavusername"
             password = "webdavpassword"
             token = "webdavtoken"
+            disable_create_dir = true
 
             [cache.oss]
             bucket = "name"
@@ -1018,6 +1026,7 @@ mod test {
                 username: Some("webdavusername".into()),
                 password: Some("webdavpassword".into()),
                 token: Some("webdavtoken".into()),
+                disable_create_dir: true,
                 ..Webdav::from_endpoint("http://127.0.0.1:8080")
             }
             .into(),
