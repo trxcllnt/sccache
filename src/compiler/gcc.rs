@@ -3446,6 +3446,44 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_compile_multiarch_is_distributed() {
+        let f = TestFixture::new();
+        let dist_command = |args: Vec<String>| {
+            let parsed_args = match parse_arguments_clang(args, false) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            generate_compile_commands(
+                &f.bins[0],
+                &parsed_args,
+                f.tempdir.path(),
+                &[],
+                CCompilerKind::Clang,
+            )
+            .unwrap()
+            .1
+        };
+        with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
+            assert!(
+                dist_command(stringvec!["-arch", "arm64", "-c", "foo.c", "-o", "foo.o"]).is_some()
+            );
+            assert!(
+                dist_command(stringvec![
+                    "-arch", "x86_64", "-arch", "x86_64", "-c", "foo.c", "-o", "foo.o"
+                ])
+                .is_some()
+            );
+            assert!(
+                dist_command(stringvec![
+                    "-arch", "x86_64", "-arch", "arm64", "-c", "foo.c", "-o", "foo.o"
+                ])
+                .is_some()
+            );
+        });
+    }
+
+    #[test]
     fn test_compile_simple_verbose_long() {
         let creator = new_creator();
         let f = TestFixture::new();
