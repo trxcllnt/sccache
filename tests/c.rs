@@ -16,9 +16,9 @@
 //! compiler flags sccache has to handle specially.
 
 use crate::harness::{
-    client::{SccacheClient, with_local_server},
-    compilers::{Compiler, adv_key_kind, compile_cmdline},
-    copy_to_tempdir, write_source,
+    client::{SccacheClient, make_sccache_client, with_local_server},
+    compilers::{Compiler, adv_key_kind, compile_cmdline, find_compiler},
+    copy_to_tempdir, init_logger, write_source,
 };
 use assert_cmd::prelude::*;
 use fs::File;
@@ -677,7 +677,6 @@ pub fn run_sccache_command_tests(client: &SccacheClient, compiler: &Compiler, te
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_assembler_affects_cache() -> std::result::Result<(), anyhow::Error> {
-    use crate::harness::{client::make_sccache_client, compilers::find_compiler, init_logger};
     use fs_err::os::unix::fs::OpenOptionsExt;
     use std::env;
     use std::process::Command;
@@ -805,7 +804,7 @@ test_sccache_command!(msvc, "cl");
 #[test]
 #[cfg(unix)]
 fn test_symlinked_exe() {
-    use crate::harness::{client::make_sccache_client, compilers::find_compilers};
+    use crate::harness::compilers::find_compilers;
     use std::os::unix::fs as unix_fs;
     use std::process::Command;
 
@@ -852,5 +851,195 @@ fn test_symlinked_exe() {
         assert_eq!(compiler_version, compiler_alias_version);
 
         fs::remove_file(&sccache_compiler_alias).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_multiarch_server() -> Option<(crate::harness::TestDir, SccacheClient, Compiler)> {
+    let compiler = match find_compiler("clang") {
+        Some(compiler) => compiler,
+        None => {
+            warn!("No clang found, skipping test");
+            return None;
+        }
+    };
+
+    let (tempdir, client) = make_sccache_client();
+    let client = client.with_env("SCCACHE_CACHE_MULTIARCH", "1");
+
+    Some((tempdir, client, compiler))
+}
+
+/// Writes a source file dated in the past, so that the preprocessor cache
+/// doesn't consider it too recent to be trusted.
+#[cfg(target_os = "macos")]
+fn write_past_source(tempdir: &Path, filename: &str, contents: &str) {
+    use std::time::{Duration, SystemTime};
+    write_source(tempdir, filename, contents);
+    let past = filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(10));
+    filetime::set_file_times(tempdir.join(filename), past, past).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn compile_multiarch(
+    client: &SccacheClient,
+    tempdir: &Path,
+    compiler: &Compiler,
+    args: &[OsString],
+    expected_hits: u64,
+    expected_misses: u64,
+) {
+    fs::remove_file(tempdir.join(OUTPUT)).ok();
+    client
+        .cmd()
+        .args(args)
+        .current_dir(tempdir)
+        .envs(compiler.env_vars.clone())
+        .assert()
+        .success();
+
+    let stats = client.stats().unwrap();
+    assert_eq!(expected_hits, stats.cache_hits.all());
+    assert_eq!(expected_misses, stats.cache_misses.all());
+}
+
+#[cfg(target_os = "macos")]
+fn slice_symbols(object: &Path, arch: &str) -> String {
+    let output = std::process::Command::new("nm")
+        .args(["-arch", arch])
+        .arg(object)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[cfg(target_os = "macos")]
+const MULTIARCH_INCLUDING_SRC: &str = "#ifdef __SSE2__\n#include \"sse2_impl.h\"\n#endif\n\
+                                       #ifdef __ARM_NEON\n#include \"neon_impl.h\"\n#endif\n\
+                                       int common(void) { return 0; }\n";
+
+/// Code guarded by a macro only one target defines (`__SSE2__`, `__ARM_NEON`)
+/// must reach the key, or editing it hands back a stale slice. In a header,
+/// every pass's include files must be tracked by the preprocessor cache too.
+#[test_case::test_case(false ; "code in the source")]
+#[test_case::test_case(true ; "code in headers")]
+#[cfg(target_os = "macos")]
+fn test_multiarch_slice_specific_code_affects_cache(in_headers: bool) {
+    init_logger();
+
+    let Some((tempdir, client, compiler)) = start_multiarch_server() else {
+        return;
+    };
+
+    const SRC: &str = "multiarch.c";
+    let write_slices = |sse2_symbol: &str, neon_symbol: &str| {
+        let sse2 = format!("int {sse2_symbol}(void) {{ return 1; }}\n");
+        let neon = format!("int {neon_symbol}(void) {{ return 2; }}\n");
+        if in_headers {
+            write_past_source(tempdir.path(), SRC, MULTIARCH_INCLUDING_SRC);
+            write_past_source(tempdir.path(), "sse2_impl.h", &sse2);
+            write_past_source(tempdir.path(), "neon_impl.h", &neon);
+        } else {
+            let source = format!(
+                "#ifdef __SSE2__\n{sse2}#endif\n#ifdef __ARM_NEON\n{neon}#endif\n\
+                 int common(void) {{ return 0; }}\n"
+            );
+            write_past_source(tempdir.path(), SRC, &source);
+        }
+    };
+    let args = compile_cmdline(
+        compiler.name,
+        &compiler.exe,
+        SRC,
+        OUTPUT,
+        vec_from!(OsString, "-arch", "x86_64", "-arch", "arm64"),
+    );
+    let compile = |client: &SccacheClient,
+                   sse2_symbol: &str,
+                   neon_symbol: &str,
+                   expected_hits,
+                   expected_misses| {
+        write_slices(sse2_symbol, neon_symbol);
+        compile_multiarch(
+            client,
+            tempdir.path(),
+            &compiler,
+            &args,
+            expected_hits,
+            expected_misses,
+        );
+    };
+    let object = tempdir.path().join(OUTPUT);
+
+    let client = client.start();
+    compile(&client, "sse2_v1", "neon_v1", 0, 1);
+    compile(&client, "sse2_v1", "neon_v1", 1, 1);
+    compile(&client, "sse2_v2", "neon_v1", 1, 2);
+    assert!(slice_symbols(&object, "x86_64").contains("_sse2_v2"));
+    assert!(slice_symbols(&object, "arm64").contains("_neon_v1"));
+    compile(&client, "sse2_v2", "neon_v2", 1, 3);
+    assert!(slice_symbols(&object, "x86_64").contains("_sse2_v2"));
+    assert!(slice_symbols(&object, "arm64").contains("_neon_v2"));
+}
+
+/// clang's per-arch jobs all write the same depfile, so it lists the last
+/// `-arch`'s includes only; sccache must match it on a miss and on a hit.
+#[test]
+#[cfg(target_os = "macos")]
+fn test_multiarch_depfile_matches_compiler() {
+    init_logger();
+
+    let Some((tempdir, client, compiler)) = start_multiarch_server() else {
+        return;
+    };
+
+    const SRC: &str = "multiarch.c";
+    const DEPFILE: &str = "multiarch.d";
+    write_past_source(tempdir.path(), SRC, MULTIARCH_INCLUDING_SRC);
+    write_past_source(tempdir.path(), "sse2_impl.h", "int sse2(void);\n");
+    write_past_source(tempdir.path(), "neon_impl.h", "int neon(void);\n");
+    let depfile = tempdir.path().join(DEPFILE);
+
+    let client = client.start();
+
+    let mut expected_misses = 0;
+    for archs in [["x86_64", "arm64"], ["arm64", "x86_64"]] {
+        let args = compile_cmdline(
+            compiler.name,
+            &compiler.exe,
+            SRC,
+            OUTPUT,
+            vec_from!(
+                OsString, "-arch", archs[0], "-arch", archs[1], "-MD", "-MF", DEPFILE
+            ),
+        );
+        let status = std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .current_dir(tempdir.path())
+            .envs(compiler.env_vars.clone())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let expected = fs::read_to_string(&depfile).unwrap();
+        let (last, other) = match archs[1] {
+            "arm64" => ("neon_impl.h", "sse2_impl.h"),
+            _ => ("sse2_impl.h", "neon_impl.h"),
+        };
+        assert!(expected.contains(last) && !expected.contains(other));
+
+        expected_misses += 1;
+        for expected_hits in [expected_misses - 1, expected_misses] {
+            fs::remove_file(&depfile).unwrap();
+            compile_multiarch(
+                &client,
+                tempdir.path(),
+                &compiler,
+                &args,
+                expected_hits,
+                expected_misses,
+            );
+            assert_eq!(fs::read_to_string(&depfile).unwrap(), expected);
+        }
     }
 }
