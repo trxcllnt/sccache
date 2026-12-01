@@ -114,7 +114,7 @@ impl<'a> ArchiveBuilder<'a> {
             let ldd_libraries = find_ldd_libraries(env_vars, &obj_path)
                 .with_context(|| format!("Failed to analyse {} with ldd", obj_path.display()))?;
             remaining.extend(ldd_libraries);
-            // trace!("add_executable_and_deps {}", obj_path.display());
+            // trace!("add_executable_and_deps '{}'", obj_path.display());
             self.file_set.insert(obj_path);
         }
         Ok(())
@@ -197,7 +197,7 @@ impl<'a> ArchiveBuilder<'a> {
         env_vars: &[(OsString, OsString)],
         dir_path: P,
     ) -> Result<()> {
-        let dir_path = dir_path.as_ref();
+        // trace!("add_dir_contents '{}'", dir_path.as_ref().display());
         // Although by not following symlinks we could break a custom
         // constructed toolchain with links everywhere, this is just a
         // best-effort auto packaging
