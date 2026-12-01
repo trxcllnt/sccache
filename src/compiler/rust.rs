@@ -234,7 +234,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
 /// Version number for cache key.
 const CACHE_VERSION: &[u8] = b"6";
 
-/// Get absolute paths for all source files and env-deps listed in rustc's dep-info output.
+/// Run `rustc --emit=dep-info` to get the list of source files and env-deps.
 async fn get_source_files_and_env_deps<T>(
     creator: &T,
     crate_name: &str,
@@ -374,6 +374,7 @@ async fn get_compiler_outputs<T>(
 where
     T: Clone + CommandCreatorSync,
 {
+    let start = time::Instant::now();
     let mut cmd = creator.clone().new_command_sync(executable);
     cmd.args(&arguments)
         .args(&["--print", "file-names"])
@@ -384,8 +385,13 @@ where
     let outputs = run_input_output(cmd, None).await?;
 
     let outstr = bytes_to_str(outputs.stdout).context("Error parsing rustc output")?;
-    trace!("get_compiler_outputs: {outstr:?}");
-    Ok(outstr.lines().map(|l| l.to_owned()).collect())
+    let outputs = outstr.lines().map(|l| l.to_owned()).collect::<Vec<_>>();
+    trace!(
+        "get_compiler_outputs: got {} outputs in {}: {outstr:?}",
+        outputs.len(),
+        fmt_duration_as_secs(&start.elapsed()),
+    );
+    Ok(outputs)
 }
 
 impl Rust {
@@ -1420,6 +1426,13 @@ where
             })
             .collect();
 
+        let flat_os_string_arguments: Vec<OsString> = self
+            .parsed_args
+            .arguments
+            .iter()
+            .flat_map(|arg| arg.iter_os_strings())
+            .collect();
+
         // `filtered_arguments` omits --emit and --out-dir arguments.
         // It's used for invoking rustc with `--emit=dep-info` to get the list of
         // source files for this crate.
@@ -1436,7 +1449,7 @@ where
             .cloned()
             .collect::<Vec<_>>();
 
-        let (source_files, mut env_deps) = get_source_files_and_env_deps(
+        let source_files_and_env_deps = get_source_files_and_env_deps(
             creator,
             &self.parsed_args.crate_name,
             &self.executable,
@@ -1444,8 +1457,18 @@ where
             cwd,
             env_vars,
             pool,
-        )
-        .await?;
+        );
+
+        let outputs = get_compiler_outputs(
+            creator,
+            &self.executable,
+            flat_os_string_arguments,
+            cwd,
+            env_vars,
+        );
+
+        let ((source_files, mut env_deps), mut outputs) =
+            futures::try_join!(source_files_and_env_deps, outputs)?;
 
         let abs_externs = self
             .parsed_args
@@ -1637,21 +1660,6 @@ where
         };
 
         let start = time::Instant::now();
-
-        // Turn arguments into a simple Vec<OsString> to calculate outputs.
-        let flat_os_string_arguments: Vec<OsString> = os_string_arguments
-            .into_iter()
-            .flat_map(|(arg, val)| iter::once(arg).chain(val))
-            .collect();
-
-        let mut outputs = get_compiler_outputs(
-            creator,
-            &self.executable,
-            flat_os_string_arguments,
-            cwd,
-            env_vars,
-        )
-        .await?;
 
         // metadata / dep-info don't ever generate binaries, but
         // rustc still makes them appear in the --print
