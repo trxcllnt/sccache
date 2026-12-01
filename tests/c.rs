@@ -929,6 +929,8 @@ const MULTIARCH_INCLUDING_SRC: &str = "#ifdef __SSE2__\n#include \"sse2_impl.h\"
 #[test_case::test_case(true ; "code in headers")]
 #[cfg(target_os = "macos")]
 fn test_multiarch_slice_specific_code_affects_cache(in_headers: bool) {
+    use crate::harness::init_logger;
+
     init_logger();
 
     let Some((tempdir, client, compiler)) = start_multiarch_server() else {
@@ -991,6 +993,8 @@ fn test_multiarch_slice_specific_code_affects_cache(in_headers: bool) {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_multiarch_depfile_matches_compiler() {
+    use crate::harness::init_logger;
+
     init_logger();
 
     let Some((tempdir, client, compiler)) = start_multiarch_server() else {
