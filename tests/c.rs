@@ -16,9 +16,9 @@
 //! compiler flags sccache has to handle specially.
 
 use crate::harness::{
-    client::{SccacheClient, make_sccache_client, with_local_server},
-    compilers::{Compiler, adv_key_kind, compile_cmdline, find_compiler},
-    copy_to_tempdir, init_logger, write_source,
+    client::{SccacheClient, with_local_server},
+    compilers::{Compiler, adv_key_kind, compile_cmdline},
+    copy_to_tempdir, write_source,
 };
 use assert_cmd::prelude::*;
 use fs::File;
@@ -677,6 +677,7 @@ pub fn run_sccache_command_tests(client: &SccacheClient, compiler: &Compiler, te
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_assembler_affects_cache() -> std::result::Result<(), anyhow::Error> {
+    use crate::harness::{client::make_sccache_client, compilers::find_compiler, init_logger};
     use fs_err::os::unix::fs::OpenOptionsExt;
     use std::env;
     use std::process::Command;
@@ -804,7 +805,7 @@ test_sccache_command!(msvc, "cl");
 #[test]
 #[cfg(unix)]
 fn test_symlinked_exe() {
-    use crate::harness::compilers::find_compilers;
+    use crate::harness::{client::make_sccache_client, compilers::find_compilers};
     use std::os::unix::fs as unix_fs;
     use std::process::Command;
 
@@ -856,6 +857,8 @@ fn test_symlinked_exe() {
 
 #[cfg(target_os = "macos")]
 fn start_multiarch_server() -> Option<(crate::harness::TestDir, SccacheClient, Compiler)> {
+    use crate::harness::{client::make_sccache_client, compilers::find_compiler};
+
     let compiler = match find_compiler("clang") {
         Some(compiler) => compiler,
         None => {
