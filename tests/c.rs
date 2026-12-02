@@ -1015,7 +1015,7 @@ fn test_multiarch_depfile_matches_compiler() {
         let args = compile_cmdline(
             compiler.name,
             &compiler.exe,
-            SRC,
+            tempdir.path().join(SRC).to_str().unwrap(),
             OUTPUT,
             vec_from!(
                 OsString, "-arch", archs[0], "-arch", archs[1], "-MD", "-MF", DEPFILE
