@@ -3773,6 +3773,94 @@ LLVM version: 6.0",
     }
 
     #[test]
+    fn test_multiarch_hash_covers_every_arch() {
+        let f = TestFixture::new();
+        let clang = f.mk_bin("clang").unwrap();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let storage = Arc::new(MockStorage::new(None, true));
+        let service = SccacheService::mock_with_storage(storage, pool.clone());
+        let cwd = f.tempdir.path();
+        // Write a dummy input file so the dependencies cache can work
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
+
+        // Each architecture includes a header the other one doesn't.
+        let key = |arguments: &[OsString], x86_64_header: &str, arm64_header: &str| {
+            std::fs::write(cwd.join("x86_64.h"), x86_64_header).unwrap();
+            std::fs::write(cwd.join("arm64.h"), arm64_header).unwrap();
+            let creator = new_creator();
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    "compiler_id=clang\ncompiler_version=\"16.0.0\"",
+                    "",
+                )),
+            );
+            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+            let c = detect_compiler(
+                creator.clone(),
+                &clang,
+                f.tempdir.path(),
+                &[],
+                &[],
+                pool,
+                None,
+            )
+            .wait()
+            .unwrap()
+            .0;
+            for _ in 0..2 {
+                next_command_calls(&creator, |args| {
+                    let archs = args
+                        .iter()
+                        .filter(|arg| *arg == "x86_64" || *arg == "arm64")
+                        .collect::<Vec<_>>();
+                    assert_eq!(archs.len(), 1, "one -arch a pass: {args:?}");
+                    let headers = format!("foo.o: foo.c {}.h\n", archs[0].to_string_lossy());
+                    Ok(MockChild::new(exit_status(0), headers, ""))
+                });
+            }
+            let hasher = match c.parse_arguments(arguments, cwd, &[], &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            hasher
+                .generate_hash_key(GenerateHashKeyArgs {
+                    cache_control: CacheControl::Default,
+                    creator: &creator,
+                    cwd,
+                    env_vars: &[],
+                    runtime: pool,
+                    service: &service,
+                    dist_compile: false,
+                })
+                .wait()
+                .unwrap()
+                .0
+                .key
+        };
+
+        temp_env::with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
+            let fat = ovec![
+                "-arch", "x86_64", "-arch", "arm64", "-c", "foo.c", "-o", "foo.o"
+            ];
+            assert_eq!(
+                key(&fat, "x86_64 code\n", "arm64 code\n"),
+                key(&fat, "x86_64 code\n", "arm64 code\n")
+            );
+            assert_ne!(
+                key(&fat, "x86_64 code\n", "arm64 code\n"),
+                key(&fat, "x86_64 code\n", "arm64 code, changed\n")
+            );
+            assert_ne!(
+                key(&fat, "x86_64 code\n", "arm64 code\n"),
+                key(&fat, "x86_64 code, changed\n", "arm64 code\n")
+            );
+        });
+    }
+
+    #[test]
     fn test_assembler_affects_hash() {
         drop(env_logger::try_init());
         let f = TestFixture::new();

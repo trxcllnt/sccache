@@ -26,6 +26,7 @@ use crate::{
     mock_command::CommandCreatorSync,
 };
 use async_trait::async_trait;
+use itertools::Itertools;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -124,7 +125,7 @@ impl CCompilerImpl for Clang {
     where
         T: CommandCreatorSync,
     {
-        gcc::generate_dependencies(
+        generate_dependencies(
             creator,
             executable,
             parsed_args,
@@ -186,7 +187,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("-Wno-unused-parameter", PassThroughFlag),
     take_arg!("-Xclang", OsString, Separated, XClang),
     take_arg!("-add-plugin", OsString, Separated, PassThrough),
-    take_arg!(ARCH_FLAG, OsString, Separated, Arch),
+    take_arg!(ARCH_FLAG, OsString, Separated, ClangArch),
     take_arg!("-debug-info-kind", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-dependency-dot", OsString, Separated, TooHard),
     take_arg!("-dependency-file", PathBuf, Separated, DepArgumentPath),
@@ -289,6 +290,66 @@ pub(crate) fn resolve_profile_use_path(arg: &Path, cwd: &Path) -> PathBuf {
     path
 }
 
+async fn generate_dependencies<T>(
+    creator: &T,
+    executable: &Path,
+    parsed_args: &ParsedArguments,
+    cwd: &Path,
+    env_vars: &[(OsString, OsString)],
+    kind: CCompilerKind,
+    tolerate_failure: bool,
+) -> Result<(Vec<PathBuf>, Duration)>
+where
+    T: CommandCreatorSync,
+{
+    if parsed_args.clang_archs.len() < 2 {
+        return gcc::generate_dependencies(
+            creator,
+            executable,
+            parsed_args,
+            cwd,
+            env_vars,
+            kind,
+            tolerate_failure,
+        )
+        .await;
+    }
+
+    // clang only preprocesses for one architecture at a time, and each can
+    // include different headers. Compiling for several has every architecture
+    // write the same depfiles in turn, which leaves those of the last one, so
+    // only its pass writes them. The others list their headers on stdout,
+    // unless that takes a file, as it does with `-fmodules-ts`.
+    let listed_on_stdout = (!parsed_args.cxx20_modules).then(|| parsed_args.without_depfiles());
+    let last = parsed_args.clang_archs.len() - 1;
+    let mut dependencies = vec![];
+    let mut elapsed = Duration::default();
+
+    for (i, arch) in parsed_args.clang_archs.iter().enumerate() {
+        let arch_args = listed_on_stdout
+            .as_ref()
+            .filter(|_| i < last)
+            .unwrap_or(parsed_args);
+        let (arch_dependencies, duration) = gcc::generate_dependencies(
+            creator,
+            executable,
+            &ParsedArguments {
+                clang_archs: vec![arch.clone()],
+                ..arch_args.clone()
+            },
+            cwd,
+            env_vars,
+            kind,
+            tolerate_failure,
+        )
+        .await?;
+        dependencies.extend(arch_dependencies);
+        elapsed += duration;
+    }
+
+    Ok((dependencies.into_iter().unique().collect(), elapsed))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -298,6 +359,7 @@ mod test {
     use crate::test::mock_storage::MockStorage;
     use crate::test::utils::*;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
 
     fn parse_arguments_(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
         let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
@@ -322,6 +384,148 @@ mod test {
                 o => panic!("Got unexpected parse result: {:?}", o),
             }
         }
+    }
+
+    /// Stands in for clang listing the headers of a compilation that includes
+    /// one of its own for each architecture.
+    fn list_headers(cwd: &Path, args: &[OsString]) -> Result<MockChild> {
+        let args = args
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        let arch = match args.iter().positions(|arg| *arg == "-arch").collect_vec()[..] {
+            [arch] => args[arch + 1],
+            _ => panic!("one -arch a pass: {args:?}"),
+        };
+        let mut headers = format!("foo.o: foo.c common.h {arch}.h");
+        if args.contains(&"-M") || args.contains(&"-MD") {
+            headers.push_str(&format!(" \\\n  /sdk/{arch}/types.h"));
+        }
+        headers.push('\n');
+        match args.iter().position(|arg| *arg == "-MF") {
+            Some(depfile) => {
+                std::fs::write(cwd.join(args[depfile + 1]), headers).unwrap();
+                Ok(MockChild::new(exit_status(0), "", ""))
+            }
+            None => Ok(MockChild::new(exit_status(0), headers, "")),
+        }
+    }
+
+    /// Lists the dependencies of compiling foo.c with `args`. Returns them,
+    /// the arguments of each pass of the compiler that took, and the depfile
+    /// left behind.
+    fn multiarch_dependencies(
+        args: &str,
+        passes: usize,
+    ) -> (Vec<PathBuf>, Vec<String>, Option<String>) {
+        let f = TestFixture::new();
+        let cwd = f.tempdir.path().to_owned();
+        let args = format!("{args} -c foo.c -o foo.o")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let parsed_args =
+            temp_env::with_var(
+                "SCCACHE_CACHE_MULTIARCH",
+                Some("1"),
+                || match parse_arguments_(args) {
+                    CompilerArguments::Ok(args) => args,
+                    o => panic!("Got unexpected parse result: {o:?}"),
+                },
+            );
+        let creator = new_creator();
+        let seen = Arc::new(Mutex::new(vec![]));
+        for _ in 0..passes {
+            let seen = seen.clone();
+            let cwd = cwd.clone();
+            next_command_calls(&creator, move |args| {
+                seen.lock()
+                    .unwrap()
+                    .push(args[1..].iter().map(|arg| arg.to_string_lossy()).join(" "));
+                list_headers(&cwd, args)
+            });
+        }
+        let (dependencies, _) = single_threaded_runtime()
+            .block_on(generate_dependencies(
+                &creator,
+                Path::new("clang"),
+                &parsed_args,
+                &cwd,
+                &[],
+                CCompilerKind::Clang,
+                false,
+            ))
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let depfile = std::fs::read_to_string(cwd.join("foo.d")).ok();
+        (dependencies, seen, depfile)
+    }
+
+    #[test]
+    fn test_generate_dependencies_multiarch() {
+        let all_dependencies = pathvec![
+            "/sdk/x86_64/types.h",
+            "common.h",
+            "x86_64.h",
+            "/sdk/arm64/types.h",
+            "arm64.h"
+        ];
+
+        let (dependencies, passes, depfile) = multiarch_dependencies("-arch x86_64 -arch arm64", 2);
+        assert_eq!(dependencies, all_dependencies);
+        assert_eq!(
+            passes,
+            ["-x c -arch x86_64 -M foo.c", "-x c -arch arm64 -M foo.c"]
+        );
+        assert_eq!(depfile, None);
+
+        // As with clang, the depfile is that of the last architecture, so
+        // only its passes are given one.
+        let (dependencies, passes, depfile) =
+            multiarch_dependencies("-arch x86_64 -arch arm64 -MD -MF foo.d", 2);
+        assert_eq!(dependencies, all_dependencies);
+        assert_eq!(
+            passes,
+            [
+                "-x c -arch x86_64 -M foo.c",
+                "-x c -arch arm64 -MF foo.d -MT foo.o -M foo.c"
+            ]
+        );
+        assert_eq!(
+            depfile.unwrap(),
+            "foo.o: foo.c common.h arm64.h \\\n  /sdk/arm64/types.h\n"
+        );
+
+        let (dependencies, passes, depfile) =
+            multiarch_dependencies("-arch x86_64 -arch arm64 -MMD -MF foo.d", 3);
+        assert_eq!(dependencies, all_dependencies);
+        assert_eq!(
+            passes,
+            [
+                "-x c -arch x86_64 -M foo.c",
+                "-x c -arch arm64 -MF foo.d -MT foo.o -MM foo.c",
+                "-x c -arch arm64 -M foo.c"
+            ]
+        );
+        assert_eq!(depfile.unwrap(), "foo.o: foo.c common.h arm64.h\n");
+
+        // clang compiles for an architecture it is given twice where it first comes.
+        let (_, _, depfile) =
+            multiarch_dependencies("-arch arm64 -arch x86_64 -arch arm64 -MMD -MF foo.d", 3);
+        assert_eq!(depfile.unwrap(), "foo.o: foo.c common.h x86_64.h\n");
+
+        // `-fmodules-ts` has the headers of every architecture listed in a file.
+        let (dependencies, passes, depfile) =
+            multiarch_dependencies("-arch x86_64 -arch arm64 -fmodules-ts -MD -MF foo.d", 2);
+        assert_eq!(dependencies, all_dependencies);
+        assert!(
+            passes.iter().all(|pass| pass.contains("-MF foo.d")),
+            "{passes:?}"
+        );
+        assert_eq!(
+            depfile.unwrap(),
+            "foo.o: foo.c common.h arm64.h \\\n  /sdk/arm64/types.h\n"
+        );
     }
 
     #[test]
@@ -384,7 +588,7 @@ mod test {
             a.preprocessor_args
         );
         assert_eq!(ovec!["-fabc", "/winsysroot", "../some/dir"], a.common_args);
-        assert_eq!(ovec!["-arch", "xyz"], a.arch_args);
+        assert_eq!(ovec!["xyz"], a.clang_archs);
     }
 
     #[test]

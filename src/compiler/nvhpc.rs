@@ -403,10 +403,8 @@ mod test {
                 }
             )
         );
-        assert_eq!(
-            ovec!["-MD", "-MF", "foo.o.d", "-MT", "foo.o"],
-            a.dependency_args
-        );
+        assert_eq!(ovec!["-MD"], a.write_depfile_args);
+        assert_eq!(ovec!["-MF", "foo.o.d", "-MT", "foo.o"], a.dependency_args);
         assert_eq!(ovec!["-fabc"], a.common_args);
     }
 

@@ -800,6 +800,7 @@ pub fn parse_arguments(
                 | Some(DiagnosticsColorFlag)
                 | Some(NoDiagnosticsColorFlag)
                 | Some(Arch(_))
+                | Some(ClangArch(_))
                 | Some(PassThroughFlag)
                 | Some(PassThrough(_))
                 | Some(PassThroughPath(_))
@@ -837,6 +838,8 @@ pub fn parse_arguments(
                 Some(DepArgumentPath(_))
                 | Some(DepTarget(_))
                 | Some(NeedDepTarget)
+                | Some(WriteDependencies)
+                | Some(WriteUserDependencies)
                 | Some(StructuredDepFormat(_))
                 | Some(StructuredDepTarget(_))
                 | Some(StructuredDepArgumentPath(_)) => &mut dependency_args,

@@ -2536,8 +2536,8 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("--fdevice-time-trace=", OsString, Concatenated, TooHard),
     flag!("--gen-opt-lto", PassThroughFlag),
     take_arg!("--generate-code", OsString, CanBeSeparated(b'='), PassThrough),
-    flag!("--generate-dependencies-with-compile", NeedDepTarget),
-    flag!("--generate-nonsystem-dependencies-with-compile", NeedDepTarget),
+    flag!("--generate-dependencies-with-compile", WriteDependencies),
+    flag!("--generate-nonsystem-dependencies-with-compile", WriteUserDependencies),
     take_arg!("--gpu-architecture", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--gpu-code", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--include-path", PathBuf, CanBeSeparated(b'='), PreprocessorArgumentPath),
@@ -3248,10 +3248,8 @@ mod test {
                 }
             )
         );
-        assert_eq!(
-            ovec!["-MD", "-MF", "foo.o.d", "-MT", "foo.o"],
-            a.dependency_args
-        );
+        assert_eq!(ovec!["-MD"], a.write_depfile_args);
+        assert_eq!(ovec!["-MF", "foo.o.d", "-MT", "foo.o"], a.dependency_args);
         assert_eq!(ovec!["-fabc", "-c"], a.common_args);
     }
 
@@ -3540,10 +3538,8 @@ mod test {
                 }
             )
         );
-        assert_eq!(
-            ovec!["-MD", "-MF", "foo.o.d", "-MT", "foo.o"],
-            a.dependency_args
-        );
+        assert_eq!(ovec!["-MD"], a.write_depfile_args);
+        assert_eq!(ovec!["-MF", "foo.o.d", "-MT", "foo.o"], a.dependency_args);
         assert_eq!(ovec!["-G", "-c"], a.common_args);
     }
 
@@ -3584,10 +3580,8 @@ mod test {
                 }
             )
         );
-        assert_eq!(
-            ovec!["-MD", "-MF", "foo.o.d", "-MT", "foo.o"],
-            a.dependency_args
-        );
+        assert_eq!(ovec!["-MD"], a.write_depfile_args);
+        assert_eq!(ovec!["-MF", "foo.o.d", "-MT", "foo.o"], a.dependency_args);
         assert_eq!(ovec!["--device-debug", "-c"], a.common_args);
     }
 

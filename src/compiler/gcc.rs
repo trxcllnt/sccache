@@ -18,7 +18,7 @@ use crate::{
         SingleCompileCommand,
         args::*,
         c::{
-            AnyCompileCommand, ArtifactDescriptor, CCompilerImpl, CCompilerKind,
+            AnyCompileCommand, ArtifactDescriptor, CCompilerImpl, CCompilerKind, DepfileHeaders,
             GenerateCompileCommandsArgs, GenerateDependenciesArgs, P1689r5_JSON, ParseArgs,
             ParsedArguments,
         },
@@ -26,7 +26,7 @@ use crate::{
     },
     counted_array, dist,
     errors::*,
-    mock_command::{CommandCreatorSync, RunCommand},
+    mock_command::{CommandCreatorSync, ProcessOutput, RunCommand},
     util::{OsStrExt, bytes_to_str, run_input_output, run_input_output_timed},
 };
 use async_trait::async_trait;
@@ -325,6 +325,8 @@ ArgData! { pub
     DoCompilation,
     Output(PathBuf),
     NeedDepTarget,
+    WriteDependencies,
+    WriteUserDependencies,
     // Though you might think this should be a path as it's a Makefile target,
     // it's not treated as a path by the compiler - it's just written wholesale
     // (including any funny make syntax) into the dep file.
@@ -348,6 +350,7 @@ ArgData! { pub
     ClangModuleOutput(OsString),
     XClang(OsString),
     Arch(OsString),
+    ClangArch(OsString),
     PedanticFlag,
     Standard(OsString),
     SerializeDiagnostics(PathBuf),
@@ -373,8 +376,8 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("--save-temps=obj", TooHardFlag),
     take_arg!("--serialize-diagnostics", PathBuf, Separated, SerializeDiagnostics),
     take_arg!("--sysroot", PathBuf, Separated, PassThroughPath),
-    flag!("--write-dependencies", NeedDepTarget),
-    flag!("--write-user-dependencies", NeedDepTarget),
+    flag!("--write-dependencies", WriteDependencies),
+    flag!("--write-user-dependencies", WriteUserDependencies),
     take_arg!("-A", OsString, Separated, PassThrough),
     take_arg!("-B", PathBuf, CanBeSeparated, PassThroughPath),
     take_arg!("-D", OsString, CanBeSeparated, PreprocessorArgument),
@@ -384,10 +387,10 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-I", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
     take_arg!("-L", OsString, Separated, PassThrough),
     flag!("-M", PassThroughFlag), // TooHardFlag),
-    flag!("-MD", NeedDepTarget),
+    flag!("-MD", WriteDependencies),
     take_arg!("-MF", PathBuf, Separated, DepArgumentPath),
     flag!("-MM", PassThroughFlag), // TooHardFlag),
-    flag!("-MMD", NeedDepTarget),
+    flag!("-MMD", WriteUserDependencies),
     flag!("-MP", NeedDepTarget),
     take_arg!("-MQ", OsString, Separated, DepTarget),
     take_arg!("-MT", OsString, Separated, DepTarget),
@@ -488,6 +491,7 @@ pub fn parse_arguments(
     let mut input_arg = None;
     let mut double_dash_input = false;
     let mut depfile = None;
+    let mut depfile_headers = None;
     let mut structured_depfile = None;
     let mut structured_depfile_format = None;
     let mut dep_target = None;
@@ -497,8 +501,10 @@ pub fn parse_arguments(
     let mut cxx20_modules = false;
     let mut common_args = vec![];
     let mut arch_args = vec![];
+    let mut clang_archs: Vec<OsString> = vec![];
     let mut unhashed_args = vec![];
     let mut preprocessor_args = vec![];
+    let mut write_depfile_args = vec![];
     let mut dependency_args = vec![];
     let mut extra_dist_files = vec![];
     let mut extra_hash_files = vec![];
@@ -525,7 +531,6 @@ pub fn parse_arguments(
     let mut outputs_gcno = false;
     let mut xclangs: Vec<OsString> = vec![];
     let mut color_mode = ColorMode::Auto;
-    let mut seen_arch = None;
     let mut serialize_diagnostics = None;
     let dont_cache_multiarch = env::var("SCCACHE_CACHE_MULTIARCH").is_err();
 
@@ -607,7 +612,7 @@ pub fn parse_arguments(
                     );
                 }
             }
-            Some(NeedDepTarget) => {
+            Some(NeedDepTarget) | Some(WriteDependencies) | Some(WriteUserDependencies) => {
                 need_explicit_dep_target = true;
                 if let DepArgumentRequirePath::NotNeeded = need_explicit_dep_argument_path {
                     need_explicit_dep_argument_path = DepArgumentRequirePath::Missing;
@@ -661,7 +666,8 @@ pub fn parse_arguments(
             | Some(PassThroughPath(_))
             | Some(UnhashedFlag)
             | Some(Unhashed(_))
-            | Some(ModuleMapper(_)) => {}
+            | Some(ModuleMapper(_))
+            | Some(Arch(_)) => {}
             Some(Language(lang)) => {
                 language = match lang
                     .to_str()
@@ -671,17 +677,14 @@ pub fn parse_arguments(
                     None => cannot_cache!("-x", lang.to_string_lossy().to_string()),
                 };
             }
-            Some(Arch(arch)) => {
-                if kind == CCompilerKind::Clang {
-                    match seen_arch {
-                        Some(s) if &s != arch && dont_cache_multiarch => {
-                            cannot_cache!(
-                                "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set"
-                            )
-                        }
-                        _ => {}
+            Some(ClangArch(arch)) => {
+                if !clang_archs.contains(arch) {
+                    if !clang_archs.is_empty() && dont_cache_multiarch {
+                        cannot_cache!(
+                            "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set"
+                        )
                     }
-                    seen_arch = Some(arch.clone());
+                    clang_archs.push(arch.clone());
                 }
             }
             Some(XClang(s)) => xclangs.push(s.clone()),
@@ -739,6 +742,15 @@ pub fn parse_arguments(
                 extra_hash_files.push(path);
                 &mut common_args
             }
+            Some(WriteDependencies) => {
+                // gcc and clang both prefer -MMD to -MD, in whichever order they come.
+                depfile_headers.get_or_insert(DepfileHeaders::All);
+                &mut write_depfile_args
+            }
+            Some(WriteUserDependencies) => {
+                depfile_headers = Some(DepfileHeaders::User);
+                &mut write_depfile_args
+            }
             Some(PreprocessorArgument(val)) => {
                 let flag = arg.flag_str().unwrap_or_default();
                 if matches!(flag, "-Xpreprocessor" | "-Wp") {
@@ -755,8 +767,9 @@ pub fn parse_arguments(
                         (Some("-MD"), Some(s)) |
                         (Some("--write-dependencies"), Some(s)) => {
                             depfile = Some(s.into());
+                            depfile_headers.get_or_insert(DepfileHeaders::All);
                             need_explicit_dep_argument_path = DepArgumentRequirePath::Missing;
-                            &mut dependency_args
+                            &mut write_depfile_args
                         }
                         (Some("-MF"), Some(s)) => {
                             depfile = Some(s.into());
@@ -847,6 +860,7 @@ pub fn parse_arguments(
             | Some(Language(_))
             | Some(Output(_))
             | Some(XClang(_))
+            | Some(ClangArch(_))
             | Some(DepTarget(_))
             | Some(StructuredDepTarget(_))
             | Some(SerializeDiagnostics(_)) => continue,
@@ -914,13 +928,14 @@ pub fn parse_arguments(
             Some(DiagnosticsColor(_))
             | Some(DiagnosticsColorFlag)
             | Some(NoDiagnosticsColorFlag)
-            | Some(Arch(_))
+            | Some(ClangArch(_))
             | Some(PassThrough(_))
             | Some(PassThroughFlag)
             | Some(PassThroughPath(_))
             | Some(SerializeDiagnostics(_))
             | Some(EnableModules)
             | Some(ModuleMapper(_)) => &mut common_args,
+            Some(Arch(_)) => &mut arch_args,
             Some(UnhashedFlag) | Some(Unhashed(_)) => &mut unhashed_args,
             Some(ExtraHashFile(path)) => {
                 extra_dist_files.push(cwd.join(path));
@@ -951,7 +966,9 @@ pub fn parse_arguments(
             | Some(StructuredDepTarget(_))
             | Some(StructuredDepArgumentPath(_))
             | Some(DepTarget(_))
-            | Some(NeedDepTarget) => &mut dependency_args,
+            | Some(NeedDepTarget)
+            | Some(WriteDependencies)
+            | Some(WriteUserDependencies) => &mut dependency_args,
         };
         follows_plugin_arg = match arg.flag_str() {
             Some(s) => s == "-plugin-arg",
@@ -1147,12 +1164,15 @@ pub fn parse_arguments(
         cxx20_modules,
         outputs,
         depfile,
+        depfile_headers,
         structured_depfile_format,
         structured_depfile,
+        write_depfile_args,
         dependency_args,
         preprocessor_args,
         common_args,
         arch_args,
+        clang_archs,
         unhashed_args,
         extra_dist_files,
         extra_hash_files,
@@ -1214,6 +1234,8 @@ pub fn env_with_pragma_once_fix(
         .collect()
 }
 
+/// Lists the files that compiling `parsed_args.input` reads, system headers
+/// included, writing the depfiles the user asked for along the way.
 pub async fn generate_dependencies<T>(
     creator: &T,
     executable: &Path,
@@ -1226,348 +1248,226 @@ pub async fn generate_dependencies<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut elapsed = Duration::default();
-
-    let generate_nonsystem_dependencies = parsed_args.depfile.is_some()
-        && parsed_args.dependency_args.iter().any(|arg| {
-            arg.contains("-MMD")
-                || arg.contains("--write-user-dependencies")
-                || arg.contains("--generate-nonsystem-dependencies-with-compile")
-        });
-
-    let generate_module_dependencies = parsed_args.cxx20_modules
-        && parsed_args.structured_depfile_format.is_some()
-        && parsed_args.structured_depfile.is_some();
-
-    let system_depsfile = parsed_args
-        .depfile
-        .clone()
-        .filter(|_| !generate_nonsystem_dependencies)
-        .or_else(|| {
-            // `gcc -fmodules-ts` cannot generate makefile dependencies to stdout with -M, so
-            // synthesize a depfile path (to be read below) from the object or input path name
-            if parsed_args.cxx20_modules {
-                Some(
-                    parsed_args
-                        .outputs
-                        .get("obj")
-                        .map(|obj| obj.path.as_path())
-                        .unwrap_or(parsed_args.input.as_path())
-                        .with_added_extension("sccache.d"),
-                )
-            } else {
-                None
-            }
-        });
-
-    let (
-        common_dependency_args,
-        system_dependency_args,
-        nonsystem_dependency_args,
-        extra_dependency_args,
-    ) = {
-        let mut common_dependency_args = vec![];
-        let mut system_dependency_args = vec![];
-        let mut nonsystem_dependency_args = vec![];
-        let mut extra_dependency_args: Vec<OsString> = vec![];
-
-        let (system_deps_flag, nonsystem_deps_flag) = if parsed_args.cxx20_modules {
-            (OsString::from("-MD"), OsString::from("-MMD"))
-        } else {
-            (OsString::from("-M"), OsString::from("-MM"))
-        };
-
-        for arg in parsed_args.dependency_args.iter().cloned() {
-            if arg.ends_with("-M")
-                || arg.ends_with("--dependencies")
-                || arg.contains("-MD")
-                || arg.contains("--write-dependencies")
-                || arg.contains("--generate-dependencies-with-compile")
-            {
-                if !system_dependency_args.contains(&system_deps_flag) {
-                    system_dependency_args.push(system_deps_flag.clone());
-                }
-            } else if arg.ends_with("-MM")
-                || arg.ends_with("--user-dependencies")
-                || arg.contains("-MMD")
-                || arg.contains("--write-user-dependencies")
-                || arg.contains("--generate-nonsystem-dependencies-with-compile")
-            {
-                if !nonsystem_dependency_args.contains(&nonsystem_deps_flag) {
-                    nonsystem_dependency_args.push(nonsystem_deps_flag.clone());
-                }
-            } else {
-                common_dependency_args.push(arg);
-            }
-        }
-
-        if system_dependency_args.is_empty() {
-            system_dependency_args.push(system_deps_flag);
-        }
-
-        if generate_nonsystem_dependencies && nonsystem_dependency_args.is_empty() {
-            nonsystem_dependency_args.push(nonsystem_deps_flag);
-        }
-
-        system_dependency_args.dedup();
-        nonsystem_dependency_args.dedup();
-
-        if parsed_args.cxx20_modules {
-            // gcc -fmodules-ts modules cannot generate makefile dependencies to stdout with -M, must use -MD -E
-            extra_dependency_args.push("-E".into());
-            extra_dependency_args.push("-P".into());
-            extra_dependency_args.push("-o".into());
-            extra_dependency_args.push(if cfg!(windows) { "nul" } else { "/dev/null" }.into());
-        } else if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Nvhpc) {
-            // NVHPC requires -E with -M, gcc requires -E with -Wp,-M
-            extra_dependency_args.push("-E".into());
-        }
-
-        let (
-            common_dependency_args,
-            system_dependency_args,
-            nonsystem_dependency_args, //
-        ) = if matches!(kind, CCompilerKind::Gcc) {
-            let transform_for_qnx_qcc_and_qxx = |args: Vec<OsString>| -> Vec<OsString> {
-                let mut qnx_args = vec![];
-                let mut it = args.into_iter();
-                while let Some(mut arg) = it.next() {
-                    if !arg.starts_with("-Xpreprocessor") && !arg.starts_with("-Wp") {
-                        let mut wp = OsString::new();
-                        wp.push("-Wp,");
-                        match arg.to_str() {
-                            Some("-MD") => {
-                                if let Some(val) = system_depsfile.as_deref() {
-                                    wp.push(arg);
-                                    wp.push(",");
-                                    wp.push(val);
-                                    arg = wp;
-                                } else {
-                                    continue;
-                                }
-                            }
-                            Some("-MMD") => {
-                                if let Some(val) = parsed_args.depfile.as_deref() {
-                                    wp.push(arg);
-                                    wp.push(",");
-                                    wp.push(val);
-                                    arg = wp;
-                                } else {
-                                    continue;
-                                }
-                            }
-                            Some("-MF" | "-MT" | "-MQ") => {
-                                if let Some(val) = it.next() {
-                                    wp.push(arg);
-                                    wp.push(",");
-                                    wp.push(val);
-                                    arg = wp;
-                                } else {
-                                    continue;
-                                }
-                            }
-                            _ => {
-                                wp.push(arg);
-                                arg = wp;
-                            }
-                        }
-                    }
-                    qnx_args.push(arg);
-                }
-
-                qnx_args
-            };
-
-            (
-                transform_for_qnx_qcc_and_qxx(common_dependency_args),
-                transform_for_qnx_qcc_and_qxx(system_dependency_args),
-                transform_for_qnx_qcc_and_qxx(nonsystem_dependency_args),
-            )
-        } else {
-            (
-                common_dependency_args,
-                system_dependency_args,
-                nonsystem_dependency_args,
-            )
-        };
-
-        (
-            common_dependency_args,
-            system_dependency_args,
-            nonsystem_dependency_args,
-            extra_dependency_args,
-        )
+    let compile_args = header_listing_compile_args(parsed_args, kind);
+    let dependency_args = if kind == CCompilerKind::Gcc {
+        through_preprocessor(&parsed_args.dependency_args)
+    } else {
+        parsed_args.dependency_args.clone()
     };
 
-    let args_without_dependency_flags = {
-        let mut iter = parsed_args
-            .language
-            .as_compiler_str(kind.into())
-            .into_iter()
-            // Set the langauge flag
-            .flat_map(|lang| ["-x", lang])
-            .map(OsStr::new)
-            .chain(
-                std::iter::empty()
-                    .chain(parsed_args.preprocessor_args.iter())
-                    .chain(parsed_args.arch_args.iter())
-                    .chain(parsed_args.common_args.iter())
-                    .map(|arg| arg.as_os_str()),
-            )
-            .filter(|&arg| arg != parsed_args.compilation_flag);
-
-        let mut args_without_dependency_flags = vec![];
-
-        // Filter out verbose flags (both gcc and nvcc) since they write to stdout on Windows
-        while let Some(arg) = iter.next() {
-            let next_arg = if arg == "-Xcompiler" {
-                iter.next()
-            } else {
-                None
-            };
-
-            let maybe_verbose = next_arg.or(arg.strip_prefix("-Wp,")).unwrap_or(arg);
-            if ["-v", "-v2", "--verbose", "--verbose2"]
-                .into_iter()
-                .any(|v| {
-                    maybe_verbose == v
-                        || maybe_verbose.contains(format!(",{v}"))
-                        || maybe_verbose.contains(format!("{v},"))
-                })
-            {
-                continue;
-            } else {
-                args_without_dependency_flags.extend(std::iter::once(arg).chain(next_arg));
-            }
-        }
-
-        args_without_dependency_flags
-    };
-
-    // If `-MMD -MF <file>`, write that depfile out now. We need to return
-    // dependencies with system includes to compute the hash key, but the
-    // user requested dependencies *without* system includes be written
-    // to `parsed_args.depfile`
-
-    if generate_nonsystem_dependencies {
-        let args = args_without_dependency_flags
-            .clone()
-            .into_iter()
-            .chain(common_dependency_args.iter().map(|arg| arg.as_os_str()))
-            .chain(nonsystem_dependency_args.iter().map(|arg| arg.as_os_str()))
-            .chain(extra_dependency_args.iter().map(|arg| arg.as_os_str()))
-            .chain(parsed_args.double_dash_input.then_some(OsStr::new("--")))
-            .chain(std::iter::once(parsed_args.input.as_os_str()));
-
+    let list_headers = |headers, dependency_args: &[OsString], depfile: Option<&Path>| {
         let mut cmd = creator.clone().new_command_sync(executable);
-
         cmd.current_dir(cwd)
             .env_clear()
-            .envs(env_vars.iter().cloned());
-
-        for arg in args {
-            cmd.arg(arg);
+            .envs(env_vars.iter().cloned())
+            .args(&compile_args)
+            .args(dependency_args)
+            .args(&header_listing_args(parsed_args, kind, headers, depfile));
+        if parsed_args.double_dash_input {
+            cmd.arg("--");
         }
-
+        cmd.arg(&parsed_args.input);
         trace!(
-            "[{}]: user dependencies: {cmd}",
-            parsed_args.output_pretty(),
+            "[{}]: {headers:?} dependencies: {cmd}",
+            parsed_args.output_pretty()
         );
+        run_tolerating_failure(cmd, tolerate_failure)
+    };
 
+    let mut elapsed = Duration::default();
+
+    // The hash key covers the system headers, so a depfile the user asked for
+    // without them takes a pass of its own.
+    let user_depfile = parsed_args
+        .depfile
+        .as_deref()
+        .filter(|_| parsed_args.depfile_headers == Some(DepfileHeaders::User));
+    if user_depfile.is_some() {
         let (_, duration) =
-            run_input_output_timed(cmd, None)
-                .await
-                .or_else(|(err, duration)| match err.downcast::<ProcessError>() {
-                    Ok(ProcessError(out)) => {
-                        if tolerate_failure {
-                            Ok((out, duration))
-                        } else {
-                            Err(ProcessError(out).into())
-                        }
-                    }
-                    Err(err) => Err(err),
-                })?;
+            list_headers(DepfileHeaders::User, &dependency_args, user_depfile).await?;
         elapsed += duration;
     }
 
-    let cmd = {
-        let args = args_without_dependency_flags
-            .clone()
-            .into_iter()
-            .chain(
-                (!generate_nonsystem_dependencies)
-                    .then_some(common_dependency_args.iter())
-                    .into_iter()
-                    .flatten()
-                    .chain(system_dependency_args.iter())
-                    .map(|arg| arg.as_os_str()),
-            )
-            .chain(extra_dependency_args.iter().map(|arg| arg.as_os_str()))
-            .chain(parsed_args.double_dash_input.then_some(OsStr::new("--")))
-            .chain(std::iter::once(parsed_args.input.as_os_str()));
-
-        let mut cmd = creator.clone().new_command_sync(executable);
-
-        cmd.current_dir(cwd)
-            .env_clear()
-            .envs(env_vars.iter().cloned());
-
-        for arg in args {
-            cmd.arg(arg);
-        }
-
-        cmd
+    let all_headers_depfile = match (parsed_args.depfile.as_deref(), user_depfile) {
+        (Some(depfile), None) => Some(depfile.to_owned()),
+        // `gcc -fmodules-ts` cannot list headers on stdout, so have it write
+        // them to a file named after the object.
+        _ if parsed_args.cxx20_modules => Some(
+            parsed_args
+                .outputs
+                .get("obj")
+                .map(|obj| obj.path.as_path())
+                .unwrap_or(parsed_args.input.as_path())
+                .with_added_extension("sccache.d"),
+        ),
+        _ => None,
     };
-
-    trace!("[{}]: dependencies: {cmd}", parsed_args.output_pretty());
-
-    let (output, duration) =
-        run_input_output_timed(cmd, None)
-            .await
-            .or_else(|(err, duration)| match err.downcast::<ProcessError>() {
-                Ok(ProcessError(out)) => {
-                    if tolerate_failure {
-                        Ok((out, duration))
-                    } else {
-                        Err(ProcessError(out).into())
-                    }
-                }
-                Err(err) => Err(err),
-            })?;
-
+    let (output, duration) = list_headers(
+        DepfileHeaders::All,
+        // These name the depfile the pass above wrote.
+        if user_depfile.is_some() {
+            &[]
+        } else {
+            &dependency_args
+        },
+        all_headers_depfile.as_deref(),
+    )
+    .await?;
     elapsed += duration;
 
     let start = Instant::now();
-    let dependencies = [
-        if generate_module_dependencies
-            && let Some(depfile) = parsed_args.structured_depfile.as_deref()
-        {
-            parse_dependencies(
-                &parsed_args.input,
-                parsed_args.structured_depfile_format.as_deref(),
-                &read_depfile(cwd.join(depfile)).await?,
-            )?
-        } else {
-            vec![]
-        },
-        parse_dependencies(
+    let mut dependencies = vec![];
+    if parsed_args.cxx20_modules
+        && let Some(format) = parsed_args.structured_depfile_format.as_deref()
+        && let Some(depfile) = parsed_args.structured_depfile.as_deref()
+    {
+        dependencies = parse_dependencies(
             &parsed_args.input,
-            None,
-            &if let Some(depfile) = system_depsfile {
-                read_depfile(cwd.join(depfile)).await?
-            } else {
-                bytes_to_str(output.stdout)?
-            },
-        )?,
-    ]
-    .concat()
-    .into_iter()
-    .unique()
-    .collect();
-
+            Some(format),
+            read_depfile(cwd.join(depfile)).await?,
+        )?;
+    }
+    dependencies.extend(parse_makefile_dependencies(
+        &parsed_args.input,
+        match all_headers_depfile {
+            Some(depfile) => read_depfile(cwd.join(depfile)).await?,
+            None => bytes_to_str(output.stdout)?,
+        },
+    )?);
+    let dependencies = dependencies.into_iter().unique().collect();
     elapsed += start.elapsed();
 
     Ok((dependencies, elapsed))
+}
+
+/// The arguments of the compilation that listing its headers needs too.
+fn header_listing_compile_args(
+    parsed_args: &ParsedArguments,
+    kind: CCompilerKind,
+) -> Vec<OsString> {
+    let clang_arch_args = parsed_args.clang_arch_args();
+    let mut iter = parsed_args
+        .language
+        .as_compiler_str(kind.into())
+        .into_iter()
+        .flat_map(|lang| ["-x", lang])
+        .map(OsStr::new)
+        .chain(
+            std::iter::empty()
+                .chain(parsed_args.preprocessor_args.iter())
+                .chain(parsed_args.arch_args.iter())
+                .chain(clang_arch_args.iter())
+                .chain(parsed_args.common_args.iter())
+                .map(|arg| arg.as_os_str()),
+        )
+        .filter(|&arg| arg != parsed_args.compilation_flag);
+
+    let mut args = vec![];
+
+    // Filter out verbose flags (both gcc and nvcc) since they write to stdout on Windows
+    while let Some(arg) = iter.next() {
+        let next_arg = if arg == "-Xcompiler" {
+            iter.next()
+        } else {
+            None
+        };
+
+        let maybe_verbose = next_arg.or(arg.strip_prefix("-Wp,")).unwrap_or(arg);
+        let is_verbose = ["-v", "-v2", "--verbose", "--verbose2"]
+            .into_iter()
+            .any(|v| {
+                maybe_verbose == v
+                    || maybe_verbose.contains(format!(",{v}"))
+                    || maybe_verbose.contains(format!("{v},"))
+            });
+        if !is_verbose {
+            args.extend(std::iter::once(arg).chain(next_arg).map(OsStr::to_owned));
+        }
+    }
+
+    args
+}
+
+/// The arguments that have the compiler list `headers` instead of compiling:
+/// in `depfile` if there is one, on stdout otherwise.
+fn header_listing_args(
+    parsed_args: &ParsedArguments,
+    kind: CCompilerKind,
+    headers: DepfileHeaders,
+    depfile: Option<&Path>,
+) -> Vec<OsString> {
+    let modules = parsed_args.cxx20_modules;
+    // `gcc -fmodules-ts` cannot list headers with -M, only while it preprocesses.
+    let flag = match (headers, modules) {
+        (DepfileHeaders::All, false) => "-M",
+        (DepfileHeaders::User, false) => "-MM",
+        (DepfileHeaders::All, true) => "-MD",
+        (DepfileHeaders::User, true) => "-MMD",
+    };
+
+    let mut args = vec![];
+    if kind == CCompilerKind::Gcc {
+        // See `through_preprocessor`. There, -MD and -MMD take the depfile.
+        let mut arg = OsString::from(format!("-Wp,{flag}"));
+        if modules && let Some(depfile) = depfile {
+            arg.push(",");
+            arg.push(depfile);
+        }
+        args.push(arg);
+    } else {
+        args.push(flag.into());
+    }
+
+    if modules {
+        let null = if cfg!(windows) { "nul" } else { "/dev/null" };
+        args.extend(["-E", "-P", "-o", null].map(OsString::from));
+    } else if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Nvhpc) {
+        // NVHPC requires -E with -M, gcc requires -E with -Wp,-M
+        args.push("-E".into());
+    }
+
+    args
+}
+
+/// QNX's qcc and q++ only take dependency arguments by way of the preprocessor.
+fn through_preprocessor(args: &[OsString]) -> Vec<OsString> {
+    let mut wrapped = vec![];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg.starts_with("-Xpreprocessor") || arg.starts_with("-Wp") {
+            wrapped.push(arg.clone());
+            continue;
+        }
+        let mut wp = OsString::from("-Wp,");
+        wp.push(arg);
+        if matches!(arg.to_str(), Some("-MF" | "-MT" | "-MQ")) {
+            let Some(value) = args.next() else {
+                continue;
+            };
+            wp.push(",");
+            wp.push(value);
+        }
+        wrapped.push(wp);
+    }
+    wrapped
+}
+
+/// Runs `cmd`. With `tolerate_failure`, a compiler that exits with an error
+/// is not one, and its output is returned as is.
+async fn run_tolerating_failure<C>(
+    cmd: C,
+    tolerate_failure: bool,
+) -> Result<(ProcessOutput, Duration)>
+where
+    C: RunCommand,
+{
+    run_input_output_timed(cmd, None)
+        .await
+        .or_else(|(err, duration)| match err.downcast::<ProcessError>() {
+            Ok(ProcessError(out)) if tolerate_failure => Ok((out, duration)),
+            Ok(err) => Err(err.into()),
+            Err(err) => Err(err),
+        })
 }
 
 pub async fn read_depfile<'a, P: AsRef<Path>>(depfile: P) -> Result<std::borrow::Cow<'a, str>> {
@@ -1696,9 +1596,11 @@ pub fn generate_compile_commands(
     arguments.extend_from_slice(&parsed_args.unhashed_args);
     arguments.extend_from_slice(&parsed_args.common_args);
     arguments.extend_from_slice(&parsed_args.arch_args);
+    arguments.extend(parsed_args.clang_arch_args());
 
     if parsed_args.language.needs_c_preprocessing() {
         // Only add dependency args for files that need preprocessing
+        arguments.extend_from_slice(&parsed_args.write_depfile_args);
         arguments.extend_from_slice(&parsed_args.dependency_args);
 
         // Rewrite `-fdiagnostics-color[=auto]` to `fdiagnostics-color=always`,
@@ -1898,6 +1800,7 @@ fn split_gnu_response_file_args(contents: &str) -> Vec<OsString> {
 mod test {
     use itertools::assert_equal;
     use std::io::Write;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::compiler::*;
@@ -2666,7 +2569,9 @@ mod test {
             input,
             language,
             outputs,
+            write_depfile_args,
             dependency_args,
+            depfile_headers,
             preprocessor_args,
             msvc_show_includes,
             common_args,
@@ -2696,10 +2601,9 @@ mod test {
                 }
             )
         );
-        assert_eq!(
-            ovec!["-MF", "foo.o.d", "-MD", "-MT", "foo.o"],
-            dependency_args
-        );
+        assert_eq!(ovec!["-MD"], write_depfile_args);
+        assert_eq!(Some(DepfileHeaders::All), depfile_headers);
+        assert_eq!(ovec!["-MF", "foo.o.d", "-MT", "foo.o"], dependency_args);
         assert!(preprocessor_args.is_empty());
         assert_eq!(ovec!["-fabc"], common_args);
         assert!(!msvc_show_includes);
@@ -2714,7 +2618,9 @@ mod test {
             input,
             language,
             outputs,
+            write_depfile_args,
             dependency_args,
+            depfile_headers,
             preprocessor_args,
             msvc_show_includes,
             common_args,
@@ -2744,10 +2650,9 @@ mod test {
                 }
             )
         );
-        assert_eq!(
-            ovec!["-MF", "foo.o.d", "-MD", "-MQ", "foo.o"],
-            dependency_args
-        );
+        assert_eq!(ovec!["-MD"], write_depfile_args);
+        assert_eq!(Some(DepfileHeaders::All), depfile_headers);
+        assert_eq!(ovec!["-MF", "foo.o.d", "-MQ", "foo.o"], dependency_args);
         assert!(preprocessor_args.is_empty());
         assert_eq!(ovec!["-fabc"], common_args);
         assert!(!msvc_show_includes);
@@ -2790,7 +2695,9 @@ mod test {
             input,
             language,
             outputs,
+            write_depfile_args,
             dependency_args,
+            depfile_headers,
             msvc_show_includes,
             common_args,
             depfile,
@@ -2819,10 +2726,9 @@ mod test {
                 }
             )
         );
-        assert_eq!(
-            ovec!["-MF", "foo.o.d", "-MD", "-MT", "foo.o"],
-            dependency_args
-        );
+        assert_eq!(ovec!["-MD"], write_depfile_args);
+        assert_eq!(Some(DepfileHeaders::All), depfile_headers);
+        assert_eq!(ovec!["-MF", "foo.o.d", "-MT", "foo.o"], dependency_args);
         assert_eq!(ovec!["-fabc"], common_args);
         assert!(!msvc_show_includes);
     }
@@ -2834,7 +2740,9 @@ mod test {
             input,
             language,
             outputs,
+            write_depfile_args,
             dependency_args,
+            depfile_headers,
             msvc_show_includes,
             common_args,
             depfile,
@@ -2863,8 +2771,10 @@ mod test {
                 }
             )
         );
+        assert_eq!(ovec!["-MMD"], write_depfile_args);
+        assert_eq!(Some(DepfileHeaders::User), depfile_headers);
         assert_eq!(
-            ovec!["-MMD", "-MT", "foo/bar.o", "-MF", "foo/bar.d"],
+            ovec!["-MT", "foo/bar.o", "-MF", "foo/bar.d"],
             dependency_args
         );
         assert_eq!(ovec!["-fabc"], common_args);
@@ -3053,7 +2963,7 @@ mod test {
                 ],
                 false,
             ) {
-                CompilerArguments::Ok(_) => {}
+                CompilerArguments::Ok(args) => assert_eq!(ovec!["arm64"], args.clang_archs),
                 o => panic!("Got unexpected parse result: {o:?}"),
             }
 
@@ -3068,7 +2978,7 @@ mod test {
                 preprocessor_args,
                 msvc_show_includes,
                 common_args,
-                arch_args,
+                clang_archs,
                 ..
             } = match parse_arguments_clang(args, false) {
                 CompilerArguments::Ok(args) => args,
@@ -3089,7 +2999,7 @@ mod test {
             );
             assert!(preprocessor_args.is_empty());
             assert_eq!(ovec!["-fPIC"], common_args);
-            assert_eq!(ovec!["-arch", "arm64", "-arch", "i386"], arch_args);
+            assert_eq!(ovec!["arm64", "i386"], clang_archs);
             assert!(!msvc_show_includes);
         });
     }
@@ -3492,7 +3402,9 @@ mod test {
             input,
             language,
             outputs,
+            write_depfile_args,
             dependency_args,
+            depfile_headers,
             msvc_show_includes,
             common_args,
             depfile,
@@ -3521,11 +3433,221 @@ mod test {
                 }
             )
         );
-        assert_eq!(
-            ovec!["-Wp,-MD,foo.o.d", "-Wp,-MT,foo.o", "-Wp,-MF,foo.o.d"],
-            dependency_args
-        );
+        assert_eq!(ovec!["-Wp,-MD,foo.o.d"], write_depfile_args);
+        assert_eq!(Some(DepfileHeaders::All), depfile_headers);
+        assert_eq!(ovec!["-Wp,-MT,foo.o", "-Wp,-MF,foo.o.d"], dependency_args);
         assert_eq!(ovec!["-fabc"], common_args);
         assert!(!msvc_show_includes);
+    }
+
+    /// Stands in for the compiler listing headers: on stdout, or in the files
+    /// its arguments name.
+    fn list_headers(cwd: &Path, args: &[OsString]) -> Result<MockChild> {
+        const MODULES: &str = r#"{"version": 1, "revision": 0, "rules": [{
+            "primary-output": "foo.o",
+            "requires": [{"logical-name": "bar", "source-path": "bar.cppm"}]
+        }]}"#;
+
+        let args = args
+            .iter()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        let mut headers = format!("foo.o: {} foo.h", args.last().unwrap());
+        if !args
+            .iter()
+            .any(|arg| arg.ends_with("-MM") || arg.contains("-MMD"))
+        {
+            headers.push_str(" \\\n /usr/include/stdio.h");
+        }
+        headers.push('\n');
+        let mut wrote_headers = false;
+        for (i, arg) in args.iter().enumerate() {
+            let depfile = match *arg {
+                "-MF" => Some(args[i + 1]),
+                arg => ["-Wp,-MF,", "-Wp,-MD,", "-Wp,-MMD,"]
+                    .iter()
+                    .find_map(|flag| arg.strip_prefix(flag)),
+            };
+            if let Some(depfile) = depfile {
+                fs::write(cwd.join(depfile), &headers).unwrap();
+                wrote_headers = true;
+            }
+            if let Some((_, depfile)) = arg.split_once("-fdeps-file=") {
+                fs::write(cwd.join(depfile), MODULES).unwrap();
+            }
+        }
+        let stdout = if wrote_headers { "" } else { &headers };
+        Ok(MockChild::new(exit_status(0), stdout, ""))
+    }
+
+    /// Lists the dependencies of the compilation `args` describes. Returns them,
+    /// and the arguments of each pass of the compiler that took.
+    fn generate_dependencies_(
+        kind: CCompilerKind,
+        args: &str,
+        cwd: &Path,
+        passes: usize,
+    ) -> (Vec<PathBuf>, Vec<String>) {
+        let args = args.split_whitespace().map(str::to_owned).collect();
+        let parsed_args = match kind {
+            CCompilerKind::Clang => parse_arguments_clang(args, false),
+            _ => parse_arguments_(args, false),
+        };
+        let parsed_args = match parsed_args {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {o:?}"),
+        };
+        let creator = new_creator();
+        let seen = Arc::new(Mutex::new(vec![]));
+        for _ in 0..passes {
+            let seen = seen.clone();
+            let cwd = cwd.to_owned();
+            next_command_calls(&creator, move |args| {
+                seen.lock()
+                    .unwrap()
+                    .push(args[1..].iter().map(|arg| arg.to_string_lossy()).join(" "));
+                list_headers(&cwd, args)
+            });
+        }
+        let (dependencies, _) = single_threaded_runtime()
+            .block_on(generate_dependencies(
+                &creator,
+                Path::new("cc"),
+                &parsed_args,
+                cwd,
+                &[],
+                kind,
+                false,
+            ))
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        (dependencies, seen)
+    }
+
+    #[test]
+    fn test_generate_dependencies_passes() {
+        use CCompilerKind::{Clang, Gcc};
+
+        let null = if cfg!(windows) { "nul" } else { "/dev/null" };
+        let modules = format!("-E -P -o {null} foo.cpp");
+        // The compilation, the passes it takes, and whether the depfile it
+        // leaves behind lists the system headers.
+        let cases: &[(CCompilerKind, &str, &[&str], Option<bool>)] = &[
+            (Clang, "-c foo.c -o foo.o", &["-x c -M foo.c"], None),
+            (
+                Clang,
+                "-c foo.c -o foo.o -MD -MF foo.d",
+                &["-x c -MF foo.d -MT foo.o -M foo.c"],
+                Some(true),
+            ),
+            (
+                Clang,
+                "-c foo.c -o foo.o -MMD -MP -MF foo.d",
+                &["-x c -MP -MF foo.d -MT foo.o -MM foo.c", "-x c -M foo.c"],
+                Some(false),
+            ),
+            (
+                Clang,
+                "-c foo.c -o foo.o -MMD -MD -MF foo.d",
+                &["-x c -MF foo.d -MT foo.o -MM foo.c", "-x c -M foo.c"],
+                Some(false),
+            ),
+            (
+                Clang,
+                "-c foo.c -o foo-MD.o -MD -MF foo-MD.d",
+                &["-x c -MF foo-MD.d -MT foo-MD.o -M foo.c"],
+                None,
+            ),
+            (
+                Clang,
+                "-arch arm64 -v -c -o foo.o -- foo.c",
+                &["-x c -arch arm64 -M -- foo.c"],
+                None,
+            ),
+            (Gcc, "-c foo.c -o foo.o", &["-x c -Wp,-M -E foo.c"], None),
+            (
+                Gcc,
+                "-c foo.c -o foo.o -MD -MF foo.d",
+                &["-x c -Wp,-MF,foo.d -Wp,-MT,foo.o -Wp,-M -E foo.c"],
+                Some(true),
+            ),
+            (
+                Gcc,
+                "-c foo.c -o foo.o -Wp,-MD,foo.d -Wp,-MT,foo.o",
+                &["-x c -Wp,-MT,foo.o -Wp,-MF,foo.d -Wp,-M -E foo.c"],
+                Some(true),
+            ),
+            (
+                Gcc,
+                "-c foo.c -o foo.o -MMD -MF foo.d",
+                &[
+                    "-x c -Wp,-MF,foo.d -Wp,-MT,foo.o -Wp,-MM -E foo.c",
+                    "-x c -Wp,-M -E foo.c",
+                ],
+                Some(false),
+            ),
+            (
+                Gcc,
+                "-c foo.cpp -o foo.o -fmodules-ts",
+                &[&format!(
+                    "-x c++ -fmodules-ts -Wp,-MD,foo.o.sccache.d {modules}"
+                )],
+                None,
+            ),
+            (
+                Gcc,
+                "-c foo.cpp -o foo.o -fmodules-ts -MD -MF foo.d",
+                &[&format!(
+                    "-x c++ -fmodules-ts -Wp,-MF,foo.d -Wp,-MT,foo.o -Wp,-MD,foo.d {modules}"
+                )],
+                Some(true),
+            ),
+            (
+                Gcc,
+                "-c foo.cpp -o foo.o -fmodules-ts -MMD -MF foo.d",
+                &[
+                    &format!(
+                        "-x c++ -fmodules-ts -Wp,-MF,foo.d -Wp,-MT,foo.o -Wp,-MMD,foo.d {modules}"
+                    ),
+                    &format!("-x c++ -fmodules-ts -Wp,-MD,foo.o.sccache.d {modules}"),
+                ],
+                Some(false),
+            ),
+        ];
+
+        for (kind, args, expected_passes, depfile_lists_system_headers) in cases {
+            let f = TestFixture::new();
+            let cwd = f.tempdir.path();
+            let (dependencies, passes) =
+                generate_dependencies_(*kind, args, cwd, expected_passes.len());
+            assert_eq!(&passes, expected_passes, "{args}");
+            assert_eq!(
+                dependencies,
+                pathvec!["/usr/include/stdio.h", "foo.h"],
+                "{args}"
+            );
+            assert_eq!(
+                fs::read_to_string(cwd.join("foo.d"))
+                    .ok()
+                    .map(|depfile| depfile.contains("stdio.h")),
+                *depfile_lists_system_headers,
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_generate_dependencies_of_modules() {
+        let f = TestFixture::new();
+        let (dependencies, _) = generate_dependencies_(
+            CCompilerKind::Gcc,
+            "-c foo.cpp -o foo.o -fmodules-ts -MD -MF foo.d -fdeps-format=p1689r5 -fdeps-file=foo.ddi",
+            f.tempdir.path(),
+            1,
+        );
+        assert_eq!(
+            dependencies,
+            pathvec!["bar.cppm", "/usr/include/stdio.h", "foo.h"]
+        );
     }
 }

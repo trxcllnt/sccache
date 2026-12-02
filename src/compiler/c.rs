@@ -154,6 +154,15 @@ pub struct GenerateCompileCommandsArgs<'a> {
     pub env_vars: &'a [(OsString, OsString)],
 }
 
+/// Which headers a depfile lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepfileHeaders {
+    /// Every header (`-MD`).
+    All,
+    /// Every header outside of the system directories (`-MMD`).
+    User,
+}
+
 /// The results of parsing a compiler commandline.
 #[allow(dead_code)]
 #[derive(Default, Debug, Clone)]
@@ -172,13 +181,17 @@ pub struct ParsedArguments {
     pub cxx20_modules: bool,
     /// The file in which to generate dependencies.
     pub depfile: Option<PathBuf>,
+    /// Which headers the user asked for in `depfile`, if it is written while compiling.
+    pub depfile_headers: Option<DepfileHeaders>,
     /// The file in which to generate module dependencies.
     pub structured_depfile: Option<PathBuf>,
     /// The format of the structured dependencies file.
     pub structured_depfile_format: Option<OsString>,
     /// Output files and whether it's optional, keyed by a simple name, like "obj".
     pub outputs: HashMap<&'static str, ArtifactDescriptor>,
-    /// Commandline arguments for dependency generation.
+    /// Commandline arguments that have `depfile` written while compiling (`-MD`, `-MMD`).
+    pub write_depfile_args: Vec<OsString>,
+    /// The other commandline arguments for dependency generation.
     pub dependency_args: Vec<OsString>,
     /// Commandline arguments for the preprocessor (not including common_args).
     pub preprocessor_args: Vec<OsString>,
@@ -186,6 +199,8 @@ pub struct ParsedArguments {
     pub common_args: Vec<OsString>,
     /// Commandline arguments for the compiler that specify the architecture given
     pub arch_args: Vec<OsString>,
+    /// The distinct architectures given with clang's `-arch`, in command line order.
+    pub clang_archs: Vec<OsString>,
     /// Commandline arguments for the preprocessor or the compiler that don't affect the computed hash.
     pub unhashed_args: Vec<OsString>,
     /// Extra unhashed files that need to be sent along with dist compiles.
@@ -220,13 +235,16 @@ impl std::cmp::PartialEq for ParsedArguments {
             compilation_flag,
             cxx20_modules,
             depfile,
+            depfile_headers,
             structured_depfile,
             structured_depfile_format,
             outputs,
+            write_depfile_args,
             dependency_args,
             preprocessor_args,
             common_args,
             arch_args,
+            clang_archs,
             unhashed_args,
             extra_dist_files,
             extra_hash_files,
@@ -245,13 +263,16 @@ impl std::cmp::PartialEq for ParsedArguments {
             && compilation_flag == &other.compilation_flag
             && cxx20_modules == &other.cxx20_modules
             && depfile == &other.depfile
+            && depfile_headers == &other.depfile_headers
             && structured_depfile == &other.structured_depfile
             && structured_depfile_format == &other.structured_depfile_format
             && outputs == &other.outputs
+            && write_depfile_args == &other.write_depfile_args
             && dependency_args == &other.dependency_args
             && preprocessor_args == &other.preprocessor_args
             && common_args == &other.common_args
             && arch_args == &other.arch_args
+            && clang_archs == &other.clang_archs
             && unhashed_args == &other.unhashed_args
             && extra_dist_files == &other.extra_dist_files
             && extra_hash_files == &other.extra_hash_files
@@ -272,6 +293,29 @@ impl ParsedArguments {
             .map(|o| o.path.as_os_str())
             .and_then(|s| s.to_str().map(Cow::Borrowed))
             .unwrap_or(Cow::Borrowed("Unknown filename"))
+    }
+
+    /// These arguments, without the ones that have the compiler write depfiles.
+    pub fn without_depfiles(&self) -> Self {
+        Self {
+            write_depfile_args: vec![],
+            dependency_args: vec![],
+            depfile: None,
+            depfile_headers: None,
+            msvc_scan_depfile: None,
+            msvc_directives_depfile: None,
+            structured_depfile: None,
+            structured_depfile_format: None,
+            ..self.clone()
+        }
+    }
+
+    /// The `-arch` arguments that select `clang_archs`.
+    pub fn clang_arch_args(&self) -> Vec<OsString> {
+        self.clang_archs
+            .iter()
+            .flat_map(|arch| [super::clang::ARCH_FLAG.into(), arch.clone()])
+            .collect()
     }
 }
 
@@ -691,6 +735,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
 
                 for args in [
                     &mut args.common_args,
+                    &mut args.write_depfile_args,
                     &mut args.dependency_args,
                     &mut args.preprocessor_args,
                 ] {
@@ -877,6 +922,7 @@ where
                 .with_runtime(runtime)
                 // Hash arch, common, and preprocessor args
                 .with_args(&self.parsed_args.arch_args[..])
+                .with_args(&self.parsed_args.clang_arch_args()[..])
                 .with_args(&self.parsed_args.common_args[..])
                 .with_args(&self.parsed_args.preprocessor_args[..])
                 .with_compile_timestamp(compile_timestamp)
@@ -1032,7 +1078,9 @@ where
             .with_runtime(runtime)
             // Hash arch, common, dependency, and preprocessor args
             .with_args(&parsed_args.arch_args[..])
+            .with_args(&parsed_args.clang_arch_args()[..])
             .with_args(&parsed_args.common_args[..])
+            .with_args(&parsed_args.write_depfile_args[..])
             .with_args(&parsed_args.dependency_args[..])
             .with_args(&parsed_args.preprocessor_args[..])
             .with_compile_timestamp(compile_timestamp)
@@ -1324,15 +1372,9 @@ where
                             .as_deref()
                             .unwrap_or(parsed_args.input.as_path())
                             .to_owned(),
-                        dependency_args: vec![],
-                        depfile: None,
-                        msvc_scan_depfile: None,
-                        msvc_directives_depfile: None,
-                        structured_depfile: None,
-                        structured_depfile_format: None,
                         msvc_show_includes: false,
                         profile_generate: false,
-                        ..parsed_args.clone()
+                        ..parsed_args.without_depfiles()
                     },
                     tolerate_failure: hidden_includes_input.is_some(),
                     ..gen_deps_args.clone()
