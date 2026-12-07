@@ -505,15 +505,67 @@ fn test_symlinks() {
     let out_file = root.join("RUST_FILE");
 
     symlink(root.join("rust1"), &rust).unwrap();
-    run_sccache(&client, root, &bin);
+    run_sccache(&client, root, &bin, false);
     let output1 = fs::read(&out_file).unwrap();
 
     fs::remove_file(&rust).unwrap();
     symlink(root.join("rust2"), &rust).unwrap();
-    run_sccache(&client, root, &bin);
+    run_sccache(&client, root, &bin, false);
     let output2 = fs::read(out_file).unwrap();
 
     assert_ne!(output1, output2);
+}
+
+#[test]
+fn test_rmeta_notification_delivery_on_miss_and_hit() {
+    rmeta_notification_delivery_on_miss_and_hit(false, CargoTest::new());
+}
+
+#[test]
+fn test_rmeta_notification_delivery_on_miss_and_hit_client_side() {
+    rmeta_notification_delivery_on_miss_and_hit(true, CargoTest::new());
+}
+
+/// Runs the real sccache and checks the caller sees the `.rmeta`
+/// notification exactly once on both the miss and the hit.
+fn rmeta_notification_delivery_on_miss_and_hit(client_side: bool, test_info: CargoTest) {
+    let root = test_info.tempdir.path();
+
+    fs::write(root.join("counter"), b"0").unwrap();
+    fs::write(root.join("RUST_FILE.rs"), []).unwrap();
+    create_mock_rustc(root.join("rust"));
+    let bin = root.join("rust/bin");
+    let out_file = root.join("RUST_FILE");
+
+    let miss = run_sccache(&test_info.client, root, &bin, client_side);
+    let compiled_once = fs::read(&out_file).unwrap();
+    let hit = run_sccache(&test_info.client, root, &bin, client_side);
+    assert_eq!(
+        compiled_once,
+        fs::read(&out_file).unwrap(),
+        "second run was not a hit"
+    );
+
+    for (name, stderr) in [("miss", &miss.stderr), ("hit", &hit.stderr)] {
+        let stderr = String::from_utf8_lossy(stderr);
+        let notifications: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("\"artifact\""))
+            .collect();
+        assert_eq!(
+            1,
+            notifications
+                .iter()
+                .filter(|l| l.contains(".rmeta"))
+                .count(),
+            "{name}: .rmeta notification count in {stderr:?}"
+        );
+        assert_eq!(
+            1,
+            notifications.iter().filter(|l| l.contains(".rlib")).count(),
+            "{name}: .rlib notification count in {stderr:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -596,7 +648,12 @@ fi
 }
 
 #[cfg(unix)]
-fn run_sccache(client: &SccacheClient, root: &Path, path: &Path) {
+fn run_sccache(
+    client: &SccacheClient,
+    root: &Path,
+    path: &Path,
+    client_side: bool,
+) -> std::process::Output {
     let mut paths: OsString = path.into();
     paths.push(":");
     paths.push(std::env::var_os("PATH").unwrap());
@@ -605,6 +662,7 @@ fn run_sccache(client: &SccacheClient, root: &Path, path: &Path) {
         .cmd()
         .current_dir(root)
         .env("PATH", paths)
+        .envs(client_side.then_some(("SCCACHE_CLIENT_SIDE", "1")))
         .arg("rustc")
         .arg("RUST_FILE.rs")
         .arg("--crate-name=sccache_rustc_tests")
@@ -613,5 +671,7 @@ fn run_sccache(client: &SccacheClient, root: &Path, path: &Path) {
         .arg("--out-dir")
         .arg(root)
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .clone()
 }
