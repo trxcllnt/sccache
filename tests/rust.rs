@@ -634,8 +634,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$build" -eq 1 ]; then
+    echo '{{"artifact":"'"$PWD"'/libsccache_rustc_tests.rmeta","emit":"metadata"}}' >&2
     echo $(($(cat counter) + 1)) > counter
     cp counter RUST_FILE
+    echo '{{"artifact":"'"$PWD"'/libsccache_rustc_tests.rlib","emit":"link"}}' >&2
 fi
 "#,
         dir.display(),
