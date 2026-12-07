@@ -283,7 +283,7 @@ impl CompileCommandImpl for SingleCompileCommand {
         drop(pending);
         let _active = service.increment_active_compilations();
 
-        wait_with_input_output(child, None)
+        wait_with_input_output(child, None, None)
             .await
             .and_then(|(output, _)| output.into())
     }
