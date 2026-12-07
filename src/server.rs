@@ -1015,6 +1015,14 @@ where
     #[allow(dead_code)]
     info: ActiveInfo,
 
+    /// Notifications to deliver to the client while compiler is still running,
+    /// as [`Response::ArtifactNotification`], before [`CompileFinished`].
+    ///
+    /// * `Some` only on the clone [`SccacheService::check_compiler`] gives a
+    ///   rustc compile task.
+    /// * `None` on the shared service and every other clone.
+    notification_tx: Option<futures::channel::mpsc::UnboundedSender<Vec<u8>>>,
+
     // System info (CPU/mem usage)
     sysinfo: Arc<std::sync::Mutex<(Instant, sysinfo::System)>>,
 }
@@ -1277,6 +1285,7 @@ where
             creator,
             tx,
             info,
+            notification_tx: None,
             sysinfo: Arc::new(std::sync::Mutex::new(init_sysinfo())),
         }
     }
@@ -1314,6 +1323,7 @@ where
             creator,
             tx,
             info,
+            notification_tx: None,
             sysinfo: Arc::new(std::sync::Mutex::new(init_sysinfo())),
         }
     }
@@ -1367,6 +1377,7 @@ where
             creator,
             tx,
             info,
+            notification_tx: None,
             sysinfo: Arc::new(std::sync::Mutex::new(init_sysinfo())),
         }
     }
@@ -1462,6 +1473,14 @@ where
     pub async fn take_stats(&self) -> ServerStats {
         let mut s = self.stats.lock().await;
         std::mem::take(&mut *s)
+    }
+
+    /// Artifact notifications to deliver to the client while the compiler is
+    /// still running before [`CompileFinished`].
+    ///
+    /// See [`SccacheService::notification_tx`] for more.
+    pub fn notification_tx(&self) -> Option<&futures::channel::mpsc::UnboundedSender<Vec<u8>>> {
+        self.notification_tx.as_ref()
     }
 
     async fn merge_stats(&self, delta: ServerStats) {
@@ -1565,6 +1584,8 @@ where
                 let mut finished = None;
                 while let Some(item) = body.next().await {
                     match item? {
+                        // Also part of `CompileFinished`'s stderr.
+                        Response::ArtifactNotification(_) => {}
                         Response::CompileFinished(f) => finished = Some(f),
                         _ => bail!("unexpected body response from compile_direct"),
                     }
@@ -1612,12 +1633,29 @@ where
         // Check that we can handle this compiler with the provided commandline.
         match compiler.parse_arguments(&cmd, &cwd, &env_vars, self.storage.basedirs()) {
             CompilerArguments::Ok(hasher) => {
-                let body = futures::stream::once(
-                    self.clone()
-                        .start_compile_task(compiler, hasher, cmd, cwd, env_vars, pending)
-                        .map_ok(Response::CompileFinished),
-                )
-                .boxed();
+                let body = if compiler.kind() == CompilerKind::Rust {
+                    // Only rustc emits artifact notifications,
+                    // for `.rmeta` pipelining.
+                    let (tx, rx) = futures::channel::mpsc::unbounded();
+                    let mut me = self.clone();
+                    me.notification_tx = Some(tx);
+                    let finished = util::spawn_on(
+                        &self.rt,
+                        me.start_compile_task(compiler, hasher, cmd, cwd, env_vars, pending),
+                    );
+                    rx.map(|chunk| Ok(Response::ArtifactNotification(chunk)))
+                        .chain(futures::stream::once(async move {
+                            finished.await?.map(Response::CompileFinished)
+                        }))
+                        .boxed()
+                } else {
+                    futures::stream::once(
+                        self.clone()
+                            .start_compile_task(compiler, hasher, cmd, cwd, env_vars, pending)
+                            .map_ok(Response::CompileFinished),
+                    )
+                    .boxed()
+                };
 
                 return Message::WithBody(Response::Compile(CompileResponse::CompileStarted), body);
             }
@@ -3233,7 +3271,10 @@ mod tests {
 
         assert_eq!(Some(0), finished.output.code());
         assert!(
-            before_finished.is_empty(),
+            matches!(
+                before_finished.as_slice(),
+                [Response::ArtifactNotification(chunk)] if chunk == RMETA_NOTIFICATION
+            ),
             "delivered while the compiler runs: {before_finished:?}"
         );
         // The daemon leaves rustc's stderr intact.

@@ -40,8 +40,8 @@ use crate::{
     mock_command::{CommandCreatorSync, ProcessOutput, RunCommand},
     server,
     util::{
-        Digest, bytes_to_str, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper,
-        run_input_output, wait_with_input_output,
+        Digest, StderrLineObserver, bytes_to_str, fmt_duration_as_secs,
+        resolve_compiler_avoiding_wrapper, run_input_output, wait_with_input_output,
     },
 };
 
@@ -283,7 +283,20 @@ impl CompileCommandImpl for SingleCompileCommand {
         drop(pending);
         let _active = service.increment_active_compilations();
 
-        wait_with_input_output(child, None, None)
+        let observer = match service.notification_tx() {
+            Some(tx) => {
+                let tx = tx.clone();
+                let observer: StderrLineObserver = Box::new(move |line| {
+                    if super::rust::is_rmeta_artifact_notification(line) {
+                        let _ = tx.unbounded_send(line.to_vec());
+                    }
+                });
+                Some(observer)
+            }
+            None => None,
+        };
+
+        wait_with_input_output(child, None, observer)
             .await
             .and_then(|(output, _)| output.into())
     }
