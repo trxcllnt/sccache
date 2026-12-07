@@ -979,6 +979,158 @@ fn test_mixed_readonly_chain_is_readwrite_in_check() {
     });
 }
 
+struct CheckFailingStorage;
+
+#[async_trait]
+impl Storage for CheckFailingStorage {
+    async fn get(&self, _key: &str) -> Result<Cache<opendal::Buffer>> {
+        Err(anyhow!("intentional check failure"))
+    }
+
+    async fn del(&self, _key: &str) -> Result<()> {
+        Err(anyhow!("intentional check failure"))
+    }
+
+    async fn has(&self, _key: &str) -> bool {
+        false
+    }
+
+    async fn put(&self, _key: &str, _entry: opendal::Buffer) -> Result<Duration> {
+        Err(anyhow!("intentional check failure"))
+    }
+
+    async fn size(&self, _key: &str) -> Result<u64> {
+        Err(anyhow!("intentional check failure"))
+    }
+
+    async fn check(&self) -> Result<CacheMode> {
+        Err(anyhow!("intentional check failure"))
+    }
+
+    async fn location(&self) -> String {
+        "CheckFailingStorage".to_owned()
+    }
+
+    fn cache_type_name(&self) -> &'static str {
+        "check_failing"
+    }
+
+    async fn current_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    async fn max_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn basedirs(&self) -> &[Vec<u8>] {
+        &[]
+    }
+}
+
+#[test]
+fn test_unavailable_l1_does_not_block_healthy_l0() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let l0 = Arc::new(InMemoryStorage::new());
+    let l1 = Arc::new(CheckFailingStorage);
+
+    crate::util::block_on(&runtime, async {
+        let storage =
+            MultiLevelStorage::new(vec![l0 as Arc<dyn Storage>, l1 as Arc<dyn Storage>]).await;
+        assert!(matches!(
+            storage.check().await.unwrap(),
+            CacheMode::ReadWrite
+        ));
+    });
+}
+
+#[test]
+fn test_unavailable_l1_keeps_readonly_l0_chain_potentially_writable() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let l0 = Arc::new(ReadOnlyStorage(Arc::new(InMemoryStorage::new())));
+    let l1 = Arc::new(CheckFailingStorage);
+
+    crate::util::block_on(&runtime, async {
+        let storage =
+            MultiLevelStorage::new(vec![l0 as Arc<dyn Storage>, l1 as Arc<dyn Storage>]).await;
+        assert!(matches!(
+            storage.check().await.unwrap(),
+            CacheMode::ReadWrite
+        ));
+    });
+}
+
+#[test]
+fn test_unavailable_l1_remains_fatal_with_all_write_policy() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let l0 = Arc::new(InMemoryStorage::new());
+    let l1 = Arc::new(CheckFailingStorage);
+
+    crate::util::block_on(&runtime, async {
+        let storage = MultiLevelStorage::with_write_error_policy(
+            vec![l0 as Arc<dyn Storage>, l1 as Arc<dyn Storage>],
+            WriteErrorPolicy::All,
+        )
+        .await;
+        assert!(storage.check().await.is_err());
+    });
+}
+
+#[test]
+fn test_unavailable_l0_is_tolerated_with_ignore_write_policy() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let l0 = Arc::new(CheckFailingStorage);
+
+    crate::util::block_on(&runtime, async {
+        let storage = MultiLevelStorage::with_write_error_policy(
+            vec![l0 as Arc<dyn Storage>],
+            WriteErrorPolicy::Ignore,
+        )
+        .await;
+        assert!(matches!(
+            storage.check().await.unwrap(),
+            CacheMode::ReadWrite
+        ));
+    });
+}
+
+#[test]
+fn test_unavailable_l0_remains_fatal() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let l0 = Arc::new(CheckFailingStorage);
+    let l1 = Arc::new(InMemoryStorage::new());
+
+    crate::util::block_on(&runtime, async {
+        let storage =
+            MultiLevelStorage::new(vec![l0 as Arc<dyn Storage>, l1 as Arc<dyn Storage>]).await;
+        assert!(storage.check().await.is_err());
+    });
+}
+
 #[test]
 fn test_all_readonly_chain_is_readonly_in_check() {
     // Only a chain in which EVERY level is read-only is itself read-only.
