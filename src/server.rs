@@ -2983,15 +2983,16 @@ mod tests {
             .build()
             .unwrap();
         let config = DistClientConfig {
-            pool: runtime.handle().clone(),
             scheduler_url: None,
-            auth: config::DistAuth::Token {
+            auth: config::dist::client::Auth::Token {
                 token: String::new(),
             },
+            fallback_to_local_compile: false,
+            max_retries: 0.0,
+            net: Default::default(),
             cache_dir: PathBuf::new(),
             toolchain_cache_size: 0,
             toolchains: vec![],
-            rewrite_includes_only: false,
         };
         let container = DistClientContainer::new_with_state(DistClientState::RetryCreateAt(
             Box::new(config),

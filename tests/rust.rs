@@ -517,17 +517,20 @@ fn test_symlinks() {
 }
 
 #[test]
+#[cfg(unix)]
 fn test_rmeta_notification_delivery_on_miss_and_hit() {
     rmeta_notification_delivery_on_miss_and_hit(false, CargoTest::new());
 }
 
 #[test]
+#[cfg(unix)]
 fn test_rmeta_notification_delivery_on_miss_and_hit_client_side() {
     rmeta_notification_delivery_on_miss_and_hit(true, CargoTest::new());
 }
 
 /// Runs the real sccache and checks the caller sees the `.rmeta`
 /// notification exactly once on both the miss and the hit.
+#[cfg(unix)]
 fn rmeta_notification_delivery_on_miss_and_hit(client_side: bool, test_info: CargoTest) {
     let root = test_info.tempdir.path();
 
