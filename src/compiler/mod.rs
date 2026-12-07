@@ -37,4 +37,5 @@ mod counted_array;
 
 pub use crate::compiler::c::CCompilerKind;
 pub use crate::compiler::compiler::*;
+pub use crate::compiler::rust::is_rmeta_artifact_notification;
 pub use crate::compiler::util::{HiddenIncludesFinder, SourceFileCache, SourceFileDeps};
