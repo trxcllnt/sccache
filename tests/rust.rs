@@ -6,7 +6,6 @@ use anyhow::{Result, bail};
 use assert_cmd::{assert::AssertResult, prelude::*};
 use fs_err as fs;
 use predicates::prelude::*;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::{
     ffi::{OsStr, OsString},
