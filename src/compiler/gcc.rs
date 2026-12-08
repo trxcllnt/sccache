@@ -731,13 +731,7 @@ pub fn parse_arguments(
                 &mut common_args
             }
             Some(ExtraHashFileClangModuleFile(val)) => {
-                // -fmodule-file can be either "path" or "name=path"
-                let val_str = val.to_string_lossy();
-                let path = if let Some(idx) = val_str.find('=') {
-                    cwd.join(&val_str[idx + 1..])
-                } else {
-                    cwd.join(val)
-                };
+                let path = cwd.join(module_file_path(val));
                 extra_dist_files.push(path.clone());
                 extra_hash_files.push(path);
                 &mut common_args
@@ -943,13 +937,7 @@ pub fn parse_arguments(
                 &mut common_args
             }
             Some(ExtraHashFileClangModuleFile(val)) => {
-                // -fmodule-file can be either "path" or "name=path"
-                let val_str = val.to_string_lossy();
-                let path = if let Some(idx) = val_str.find('=') {
-                    cwd.join(&val_str[idx + 1..])
-                } else {
-                    cwd.join(val)
-                };
+                let path = cwd.join(module_file_path(val));
                 extra_dist_files.push(path.clone());
                 extra_hash_files.push(path);
                 &mut common_args
@@ -1181,6 +1169,14 @@ pub fn parse_arguments(
         color_mode,
         ..Default::default()
     })
+}
+
+/// The module file a `-fmodule-file=` value names, given as either `path` or `name=path`.
+pub(crate) fn module_file_path(val: &OsStr) -> PathBuf {
+    match val.to_string_lossy().split_once('=') {
+        Some((_, path)) => PathBuf::from(path),
+        None => PathBuf::from(val),
+    }
 }
 
 fn module_artifact_descriptor(
@@ -3648,6 +3644,15 @@ mod test {
         assert_eq!(
             dependencies,
             pathvec!["bar.cppm", "/usr/include/stdio.h", "foo.h"]
+        );
+    }
+
+    #[test]
+    fn test_module_file_path() {
+        assert_eq!(module_file_path(OsStr::new("m.pcm")), Path::new("m.pcm"));
+        assert_eq!(
+            module_file_path(OsStr::new("m=d/m.pcm")),
+            Path::new("d/m.pcm")
         );
     }
 }
