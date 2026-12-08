@@ -1181,6 +1181,9 @@ mod server {
 
         #[test]
         fn load_manifest_hash_mismatch() -> Result<()> {
+            #[cfg(feature = "dist-server")]
+            crate::dist::init_logging();
+
             let tempdir = tempfile::Builder::new()
                 .prefix("load_manifest_hash_mismatch")
                 .tempdir()
