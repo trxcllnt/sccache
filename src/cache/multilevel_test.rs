@@ -1600,6 +1600,63 @@ fn test_multilevel_get_reads_from_all_levels() {
 }
 
 #[test]
+fn test_multilevel_get_records_per_level_stats() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let l0 = Arc::new(InMemoryStorage::new());
+    let l1 = Arc::new(InMemoryStorage::new());
+
+    crate::util::block_on(&runtime, async {
+        let storage =
+            MultiLevelStorage::new(vec![l0 as Arc<dyn Storage>, l1.clone() as Arc<dyn Storage>])
+                .await;
+        l1.put("hit", CacheWrite::default().finish().unwrap().into())
+            .await
+            .unwrap();
+
+        assert!(storage.get("hit").await.unwrap().into_option().is_some());
+
+        let stats = storage.stats();
+        assert_eq!(stats.0[0].hits, 0);
+        assert_eq!(stats.0[0].misses, 1);
+        assert_eq!(stats.0[1].hits, 1);
+        assert_eq!(stats.0[1].misses, 0);
+    });
+}
+
+#[test]
+fn test_multilevel_get_records_all_level_misses() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let l0 = Arc::new(InMemoryStorage::new());
+    let l1 = Arc::new(InMemoryStorage::new());
+
+    crate::util::block_on(&runtime, async {
+        let storage =
+            MultiLevelStorage::new(vec![l0 as Arc<dyn Storage>, l1 as Arc<dyn Storage>]).await;
+        assert!(
+            storage
+                .get("missing")
+                .await
+                .unwrap()
+                .into_option()
+                .is_none()
+        );
+        let stats = storage.stats();
+        assert_eq!(stats.0[0].hits, 0);
+        assert_eq!(stats.0[0].misses, 1);
+        assert_eq!(stats.0[1].hits, 0);
+        assert_eq!(stats.0[1].misses, 1);
+    });
+}
+
+#[test]
 fn test_multilevel_put_writes_to_all_levels() {
     // Verifies that MultiLevelStorage::put propagates the raw bytes
     // to every level, so a subsequent get on any individual level
