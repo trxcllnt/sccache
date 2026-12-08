@@ -234,7 +234,7 @@ mod client {
                 }
             }
 
-            debug!("Weak key appears to be new: {weak_toolchain_key:?}");
+            debug!("Weak key '{weak_toolchain_key}' requires toolchain packaging");
 
             let package = toolchain_packager
                 .package(path_transformer)
@@ -364,14 +364,125 @@ mod client {
     ))]
     mod test_dist {
         use crate::{config, dist::PathTransformer, errors::*, test::utils::create_file};
-        use std::{io::Write, sync::Arc};
+        use std::{io::Write, path::PathBuf, sync::Arc};
 
         use {
-            crate::dist::pkg::{ArchivePackager, ToolchainPackager},
+            crate::dist::pkg::{ArchiveBuilder, ArchivePackager, ToolchainPackager},
             async_trait::async_trait,
         };
 
         use super::ClientToolchains;
+
+        mod stale_weak_mapping {
+            use super::*;
+            use std::io::Write;
+
+            struct StaticToolchainPackager(PathBuf);
+
+            #[async_trait]
+            impl ToolchainPackager for StaticToolchainPackager {
+                async fn package(
+                    self: Box<Self>,
+                    path_transformer: &mut PathTransformer,
+                ) -> Result<Arc<dyn ArchivePackager>> {
+                    let mut builder = ArchiveBuilder::new(path_transformer);
+                    let exe = self.0.join("some_executable");
+                    let mut f = std::fs::File::create(&exe)?;
+                    f.write_all(b"toolchain_contents")?;
+                    drop(f);
+                    builder.add_file(&[], exe)?;
+                    builder.build()
+                }
+            }
+
+            async fn cached_toolchain() -> Result<(
+                tempfile::TempDir,
+                PathBuf,
+                ClientToolchains,
+                crate::dist::Toolchain,
+            )> {
+                let td = tempfile::Builder::new().prefix("sccache").tempdir()?;
+                let cache_dir = td.path().join("cache");
+                let client = ClientToolchains::new(&cache_dir, 1024 * 1024, &[])?;
+                let (toolchain, _, packager) = client
+                    .hash_toolchain(
+                        "/my/compiler".as_ref(),
+                        "weak_key",
+                        Box::new(StaticToolchainPackager(td.path().to_owned())),
+                        &mut PathTransformer::new(),
+                    )
+                    .await?;
+
+                let archive = if let Some(packager) = packager.as_deref() {
+                    client.put_toolchain(&toolchain, packager).await?
+                } else {
+                    client.get_toolchain(&toolchain).await?
+                };
+
+                assert!(archive.is_some());
+
+                Ok((td, cache_dir, client, toolchain))
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn stale_weak_mapping_repackages_missing_archive() -> Result<()> {
+                let (td, cache_dir, first, toolchain) = cached_toolchain().await?;
+                drop(first);
+
+                std::fs::remove_dir_all(cache_dir.join("tc"))?;
+
+                let second = ClientToolchains::new(&cache_dir, 1024 * 1024, &[])?;
+                let (repacked, _, packager) = second
+                    .hash_toolchain(
+                        "/my/compiler".as_ref(),
+                        "weak_key",
+                        Box::new(StaticToolchainPackager(td.path().to_owned())),
+                        &mut PathTransformer::new(),
+                    )
+                    .await?;
+
+                let archive = if let Some(packager) = packager.as_deref() {
+                    second.put_toolchain(&toolchain, packager).await?
+                } else {
+                    second.get_toolchain(&toolchain).await?
+                };
+
+                assert_eq!(repacked, toolchain);
+                assert!(archive.is_some());
+                Ok(())
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn missing_archive_file_repackages_without_restart() -> Result<()> {
+                let (td, cache_dir, client, toolchain) = cached_toolchain().await?;
+
+                let archive_path = cache_dir
+                    .join("tc")
+                    .join(&toolchain.archive_id[0..1])
+                    .join(&toolchain.archive_id[1..2])
+                    .join(&toolchain.archive_id);
+                std::fs::remove_file(archive_path)?;
+
+                let (repacked, _, packager) = client
+                    .hash_toolchain(
+                        "/my/compiler".as_ref(),
+                        "weak_key",
+                        Box::new(StaticToolchainPackager(td.path().to_owned())),
+                        &mut PathTransformer::new(),
+                    )
+                    .await?;
+
+                let archive = if let Some(packager) = packager.as_deref() {
+                    client.put_toolchain(&toolchain, packager).await?
+                } else {
+                    client.get_toolchain(&toolchain).await?
+                };
+
+                assert_eq!(repacked, toolchain);
+                assert!(archive.is_some());
+                Ok(())
+            }
+        }
 
         struct PanicToolchainPackager;
 
