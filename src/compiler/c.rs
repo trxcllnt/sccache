@@ -215,6 +215,8 @@ pub struct ParsedArguments {
     pub msvc_directives_depfile: Option<PathBuf>,
     /// Whether or not the `-showIncludes` argument is passed on MSVC
     pub msvc_show_includes: bool,
+    /// Whether the MSVC input was given with `/Tc` or `/Tp`
+    pub msvc_explicit_language: bool,
     /// Whether the compilation is generating profiling or coverage data.
     pub profile_generate: bool,
     /// The color mode.
@@ -252,6 +254,7 @@ impl std::cmp::PartialEq for ParsedArguments {
             msvc_scan_depfile,
             msvc_directives_depfile,
             msvc_show_includes,
+            msvc_explicit_language,
             profile_generate,
             color_mode,
             out_dir,
@@ -280,6 +283,7 @@ impl std::cmp::PartialEq for ParsedArguments {
             && msvc_scan_depfile == &other.msvc_scan_depfile
             && msvc_directives_depfile == &other.msvc_directives_depfile
             && msvc_show_includes == &other.msvc_show_includes
+            && msvc_explicit_language == &other.msvc_explicit_language
             && profile_generate == &other.profile_generate
             && color_mode == &other.color_mode
             && out_dir == &other.out_dir

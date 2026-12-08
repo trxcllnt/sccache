@@ -245,10 +245,6 @@ ArgData! {
     DepFile(OsString),
     ProgramDatabase(PathBuf),
     DebugInfo,
-    LanguageC,
-    LanguageCWithPath(PathBuf),
-    LanguageCxx,
-    LanguageCxxWithPath(PathBuf),
     PassThrough, // Miscellaneous flags that don't prevent caching.
     PassThroughWithPath(PathBuf), // As above, recognised by prefix.
     PassThroughWithSuffix(OsString), // As above, recognised by prefix.
@@ -256,6 +252,8 @@ ArgData! {
     XClang(OsString), // -Xclang ...
     Clang(OsString), // -clang:...
     ExternalIncludePath(PathBuf),
+    CInput(PathBuf), // /Tc
+    CxxInput(PathBuf), // /Tp
 }
 
 use self::ArgData::*;
@@ -378,10 +376,10 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("Qvec-report:1", PassThrough),
     msvc_flag!("Qvec-report:2", PassThrough),
     msvc_take_arg!("RTC", OsString, Concatenated, PassThroughWithSuffix),
-    msvc_flag!("TC", LanguageC),
-    msvc_flag!("TP", LanguageCxx),
-    msvc_take_arg!("Tc", PathBuf, CanBeSeparated, LanguageCWithPath),
-    msvc_take_arg!("Tp", PathBuf, CanBeSeparated, LanguageCxxWithPath),
+    msvc_flag!("TC", PassThrough),
+    msvc_flag!("TP", PassThrough),
+    msvc_take_arg!("Tc", PathBuf, CanBeSeparated, CInput),
+    msvc_take_arg!("Tp", PathBuf, CanBeSeparated, CxxInput),
     msvc_take_arg!("U", OsString, Concatenated, PreprocessorArgument),
     msvc_take_arg!("V", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("W0", PassThrough),
@@ -547,6 +545,7 @@ pub fn parse_arguments(
 ) -> CompilerArguments<ParsedArguments> {
     let mut output_arg = None;
     let mut input_arg = None;
+    let mut explicit_language = None;
     let mut double_dash_input = false;
     let mut common_args = vec![];
     let mut unhashed_args = vec![];
@@ -568,7 +567,6 @@ pub fn parse_arguments(
     let mut multiple_input = false;
     let mut multiple_input_files = Vec::new();
     let mut too_hard_if_fd_is_present = None;
-    let mut language = None;
     let mut next_raw_arg_is_directives_depfile = false;
 
     // Custom iterator to expand `@` arguments which stand for reading a file
@@ -584,20 +582,6 @@ pub fn parse_arguments(
             Some(PassThrough) | Some(PassThroughWithPath(_)) | Some(PassThroughWithSuffix(_)) => {}
             Some(TooHardFlag) | Some(TooHard(_)) | Some(TooHardPath(_)) => {
                 cannot_cache!(arg.flag_str().expect("Can't be Argument::Raw/UnknownFlag",))
-            }
-            Some(LanguageC) => {
-                language = Some(Language::C);
-            }
-            Some(LanguageCWithPath(path)) => {
-                language = Some(Language::C);
-                input_arg = Some(path.into());
-            }
-            Some(LanguageCxx) => {
-                language = Some(Language::Cxx);
-            }
-            Some(LanguageCxxWithPath(path)) => {
-                language = Some(Language::Cxx);
-                input_arg = Some(path.into());
             }
             Some(DoCompilation) => {
                 compilation = true;
@@ -654,6 +638,16 @@ pub fn parse_arguments(
             }
             Some(XClang(s)) => xclangs.push(s.clone()),
             Some(Clang(s)) => clangs.push(s.clone()),
+            Some(CInput(path)) | Some(CxxInput(path)) => {
+                if path.as_os_str().is_empty() {
+                    cannot_cache!("no input file");
+                }
+                if input_arg.is_some() {
+                    multiple_input = true;
+                    multiple_input_files.push(path.clone().into_os_string());
+                }
+                input_arg = Some(path.clone().into_os_string());
+            }
             None => {
                 match arg {
                     Argument::Raw(ref val) if val == "--" => {
@@ -696,10 +690,6 @@ pub fn parse_arguments(
             Some(ProgramDatabase(_))
             | Some(DebugInfo)
             | Some(PassThrough)
-            | Some(LanguageC)
-            | Some(LanguageCxx)
-            | Some(LanguageCWithPath(_))
-            | Some(LanguageCxxWithPath(_))
             | Some(PassThroughWithPath(_))
             | Some(PassThroughWithSuffix(_)) => common_args.extend(
                 arg.normalize(NormalizedDisposition::Concatenated)
@@ -717,6 +707,8 @@ pub fn parse_arguments(
                 arg.normalize(NormalizedDisposition::Separated)
                     .iter_os_strings(),
             ),
+            Some(CInput(_)) => explicit_language = Some(Language::C),
+            Some(CxxInput(_)) => explicit_language = Some(Language::Cxx),
             // We ignore -MP and -FS and never pass them down to the compiler.
             //
             // -MP tells the compiler to build with multiple processes and is used
@@ -867,17 +859,13 @@ pub fn parse_arguments(
         cannot_cache!("multiple input files", format!("{multiple_input_files:?}"));
     }
 
-    let Some(input) = input_arg else {
+    let (input, language) = match input_arg {
+        Some(i) => match explicit_language.or_else(|| Language::from_file_name(Path::new(&i))) {
+            Some(l) => (i.clone(), l),
+            None => cannot_cache!("unknown source language"),
+        },
         // We can't cache compilation without an input.
-        cannot_cache!("no input file")
-    };
-
-    let language = if let Some(language) = language {
-        language
-    } else if let Some(language) = Language::from_file_name(Path::new(&input)) {
-        language
-    } else {
-        cannot_cache!("unknown source language")
+        None => cannot_cache!("no input file"),
     };
 
     let mut outputs = HashMap::new();
@@ -1050,11 +1038,27 @@ pub fn parse_arguments(
         extra_hash_files,
         uses_external_assembler: false,
         msvc_show_includes: show_includes,
+        msvc_explicit_language: explicit_language.is_some(),
         profile_generate,
         // FIXME: implement color_mode for msvc.
         color_mode: ColorMode::Auto,
         ..Default::default()
     })
+}
+
+// An input given with /Tc or /Tp has to keep the flag attached, otherwise
+// cl.exe falls back to guessing the language from the extension.
+fn msvc_input_arg(parsed_args: &ParsedArguments, input: &OsStr) -> OsString {
+    let mut arg = OsString::new();
+    if parsed_args.msvc_explicit_language {
+        match parsed_args.language {
+            Language::C => arg.push("-Tc"),
+            Language::Cxx => arg.push("-Tp"),
+            _ => {}
+        }
+    }
+    arg.push(input);
+    arg
 }
 
 async fn generate_dependencies<
@@ -1076,6 +1080,7 @@ where
 {
     let depfile = parsed_args.depfile.as_deref().filter(|_| !is_clang);
     let directives_depfile = parsed_args.msvc_directives_depfile.as_deref();
+    let input_arg = msvc_input_arg(parsed_args, parsed_args.input.as_os_str());
 
     let args = std::iter::empty()
         .chain(
@@ -1118,7 +1123,7 @@ where
             },
         )
         .chain(parsed_args.double_dash_input.then_some(OsStr::new("--")))
-        .chain(std::iter::once(parsed_args.input.as_os_str()))
+        .chain(Some(input_arg.as_os_str()))
         .collect::<Vec<_>>();
 
     let mut cmd = creator.clone().new_command_sync(executable);
@@ -1350,7 +1355,7 @@ fn generate_compile_commands(
         arguments.push("--".into());
     }
 
-    arguments.push(input.into());
+    arguments.push(msvc_input_arg(parsed_args, input.as_os_str()));
 
     #[cfg(not(feature = "dist-client"))]
     let dist_command = None;
@@ -1836,6 +1841,45 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_explicit_language_input() {
+        for (args, expected_input, expected_language) in [
+            (ovec!["-c", "-Tp", "foo.cc"], "foo.cc", Language::Cxx),
+            (ovec!["/c", "/Tp", "foo.cc"], "foo.cc", Language::Cxx),
+            (ovec!["-c", "-Tpfoo.cc"], "foo.cc", Language::Cxx),
+            (ovec!["/c", "/Tpsrc/foo.cpp"], "src/foo.cpp", Language::Cxx),
+            (ovec!["-c", "-Tp", "foo.c"], "foo.c", Language::Cxx),
+            (ovec!["-c", "-Tc", "foo.cpp"], "foo.cpp", Language::C),
+            (ovec!["/c", "/Tcfoo.cpp"], "foo.cpp", Language::C),
+            (ovec!["-c", "-Tcfoo.inc"], "foo.inc", Language::C),
+        ] {
+            let ParsedArguments {
+                input,
+                language,
+                common_args,
+                ..
+            } = match parse_arguments(args.clone()) {
+                CompilerArguments::Ok(parsed) => parsed,
+                o => panic!("Got unexpected parse result for {:?}: {:?}", args, o),
+            };
+            assert_eq!(Some(expected_input), input.to_str(), "{:?}", args);
+            assert_eq!(expected_language, language, "{:?}", args);
+            assert!(common_args.is_empty(), "{:?}", args);
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_explicit_language_input_not_cacheable() {
+        assert_eq!(
+            CompilerArguments::CannotCache("multiple input files", Some("[\"bar.c\"]".to_string())),
+            parse_arguments(ovec!["-c", "-Tp", "foo.cc", "bar.c"])
+        );
+        assert_eq!(
+            CompilerArguments::CannotCache("no input file", None),
+            parse_arguments(ovec!["-c", "-Tp"])
+        );
     }
 
     #[test]
@@ -3316,6 +3360,117 @@ mod test {
             generate_compile_commands(compiler, &parsed_args, f.tempdir.path(), &[]).unwrap();
         let expected_args = ovec!["-c", "-Fofoo.obj", "--", "foo.c"];
         assert_eq!(command.arguments, expected_args);
+    }
+
+    // #[test]
+    // fn test_preprocess_explicit_language_input() {
+    //     for (args, expected_input) in [
+    //         (ovec!["-c", "-Fofoo.obj", "-Tp", "foo.cc"], "-Tpfoo.cc"),
+    //         (ovec!["/c", "/Fofoo.obj", "/Tpfoo.cc"], "-Tpfoo.cc"),
+    //         (ovec!["-c", "-Fofoo.obj", "-Tc", "foo.cpp"], "-Tcfoo.cpp"),
+    //     ] {
+    //         let parsed_args = match parse_arguments(args) {
+    //             CompilerArguments::Ok(args) => args,
+    //             o => panic!("Got unexpected parse result: {:?}", o),
+    //         };
+    //         let mut cmd = MockCommand {
+    //             child: None,
+    //             args: vec![],
+    //         };
+    //         preprocess_cmd(
+    //             &mut cmd,
+    //             &parsed_args,
+    //             Path::new(""),
+    //             &[],
+    //             false,
+    //             false,
+    //             false,
+    //         );
+    //         let expected_args = ovec!["-EP", "-nologo", "/WX-", expected_input];
+    //         assert_eq!(cmd.args, expected_args);
+    //     }
+    // }
+
+    #[test]
+    fn test_compile_explicit_language_input() {
+        let args = ovec!["-c", "-Fofoo.obj", "-Tp", "foo.cc"];
+        let parsed_args = match parse_arguments(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        let f = TestFixture::new();
+        let compiler = &f.bins[0];
+        let (command, dist_command, _) =
+            generate_compile_commands(compiler, &parsed_args, f.tempdir.path(), &[]).unwrap();
+        let expected_args = ovec!["-c", "-Fofoo.obj", "-Tpfoo.cc"];
+        assert_eq!(command.arguments, expected_args);
+        #[cfg(feature = "dist-client")]
+        assert_eq!(
+            dist_command.expect("dist command").arguments,
+            stringvec!["-c", "-Fofoo.obj", "-Tpfoo.cc"]
+        );
+        #[cfg(not(feature = "dist-client"))]
+        assert!(dist_command.is_none());
+    }
+
+    #[test]
+    fn test_compile_strips_cl_env() {
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        let env = vec![
+            ("CL".into(), "/Ox".into()),
+            ("INCLUDE".into(), "C:\\inc".into()),
+            ("_CL_".into(), "/Gy".into()),
+        ];
+        let parsed_args = match msvc.parse_arguments(ParseArgs {
+            arguments: &args,
+            cwd: &cwd,
+            env_vars: &env,
+        }) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        let f = TestFixture::new();
+        let compiler = &f.bins[0];
+        let (command, dist_command, _) =
+            generate_compile_commands(compiler, &parsed_args, f.tempdir.path(), &env).unwrap();
+        assert!(command.arguments.iter().any(|arg| arg == "/Ox"));
+        assert!(command.arguments.iter().any(|arg| arg == "/Gy"));
+        assert!(
+            command
+                .env_vars
+                .iter()
+                .all(|(key, _)| key != "CL" && key != "_CL_")
+        );
+        assert!(
+            command
+                .env_vars
+                .iter()
+                .any(|(key, value)| key == "INCLUDE" && value == "C:\\inc")
+        );
+        #[cfg(feature = "dist-client")]
+        {
+            let dist_command = dist_command.expect("dist command");
+            assert!(
+                dist_command
+                    .env_vars
+                    .iter()
+                    .all(|(key, _)| key != "CL" && key != "_CL_")
+            );
+            assert!(
+                dist_command
+                    .env_vars
+                    .iter()
+                    .any(|(key, value)| key == "INCLUDE" && value == "C:\\inc")
+            );
+        }
+        #[cfg(not(feature = "dist-client"))]
+        assert!(dist_command.is_none());
     }
 
     #[test]
