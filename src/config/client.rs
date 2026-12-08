@@ -294,6 +294,12 @@ impl Loadable<Self> for Config {
                         return Ok(vec![(key, val.into_owned())]);
                     }
 
+                    if matches!(suf, "CLIENT_CACHE_DIR") {
+                        // SCCACHE_DIST_CLIENT_CACHE_DIR -> SCCACHE_DIST_CACHE_DIR
+                        let key = "DIST_CACHE_DIR".to_owned();
+                        return Ok(vec![(key, val.into_owned())]);
+                    }
+
                     return Ok(vec![(key.into(), val.into_owned())]);
                 }
 
@@ -1199,6 +1205,7 @@ mod test {
             ]
             .into(),
             dist: dist::Config {
+                cache_dir: "/env-dist-cache".into(),
                 #[cfg(any(feature = "dist-client", feature = "dist-server"))]
                 url: Some(HTTPUrl::from_str("http://scheduler.url")?),
                 #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
@@ -1267,6 +1274,8 @@ mod test {
             ("SCCACHE_DIST_KEEPALIVE_TIMEOUT", "100"),
             // SCCACHE_DIST_KEEPALIVE_INTERVAL -> SCCACHE_DIST_NET_KEEPALIVE_INTERVAL
             ("SCCACHE_DIST_KEEPALIVE_INTERVAL", "100"),
+            // SCCACHE_DIST_CLIENT_CACHE_DIR -> SCCACHE_DIST_CACHE_DIR
+            ("SCCACHE_DIST_CLIENT_CACHE_DIR", "/env-dist-cache"),
         ])
         .and_then(|conf| conf.validate_vars())?;
 
