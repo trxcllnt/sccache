@@ -26,10 +26,10 @@ use std::{
     str::FromStr,
 };
 
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 pub use dist::*;
 
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 mod dist {
 
     use super::*;

@@ -655,7 +655,7 @@ mod test {
         },
     };
     use std::{collections::BTreeMap, ffi::OsString};
-    #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+    #[cfg(any_dist)]
     use {crate::config::utils::HTTPUrl, std::str::FromStr};
 
     #[test]
@@ -726,7 +726,7 @@ mod test {
                         timeout: 1200,
                     },
                 },
-                #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+                #[cfg(any_dist)]
                 url: HTTPUrl::from_str("http://sccache.my-company.com").ok(),
                 #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
                 url: Some("http://sccache.my-company.com".into()),
@@ -1106,7 +1106,7 @@ mod test {
                         }
                     ],
                     toolchain_cache_size: 5368709120,
-                    #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+                    #[cfg(any_dist)]
                     url: Some(HTTPUrl::from_str("http://1.2.3.4:10600")?),
                     #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
                     url: Some("http://1.2.3.4:10600".into()),
@@ -1170,7 +1170,7 @@ mod test {
                     auth: dist::Auth::Token {
                         token: "secrettoken".into()
                     },
-                    #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+                    #[cfg(any_dist)]
                     url: Some(HTTPUrl::from_str("http://1.2.3.4:10600")?),
                     #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
                     url: Some("http://1.2.3.4:10600".into()),
@@ -1206,7 +1206,7 @@ mod test {
             .into(),
             dist: dist::Config {
                 cache_dir: "/env-dist-cache".into(),
-                #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+                #[cfg(any_dist)]
                 url: Some(HTTPUrl::from_str("http://scheduler.url")?),
                 #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
                 url: Some("http://scheduler.url".into()),
@@ -1305,7 +1305,7 @@ mod test {
             ]
             .into(),
             dist: dist::Config {
-                #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+                #[cfg(any_dist)]
                 url: Some(HTTPUrl::from_str("http://scheduler.url")?),
                 #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
                 url: Some("http://scheduler.url".into()),

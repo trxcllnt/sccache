@@ -27,11 +27,11 @@ use std::{
     time::Duration,
 };
 
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 mod cache;
 #[cfg(feature = "dist-client")]
 pub mod client_auth;
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 pub mod http;
 #[cfg(feature = "dist-server")]
 pub mod io;

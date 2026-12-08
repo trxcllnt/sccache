@@ -49,7 +49,7 @@ pub struct Config {
     #[serde(default)]
     pub net: Networking,
 
-    #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+    #[cfg(any_dist)]
     #[serde(default, alias = "scheduler_url")]
     pub url: Option<crate::config::utils::HTTPUrl>,
 

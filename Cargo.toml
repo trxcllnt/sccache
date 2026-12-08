@@ -231,6 +231,9 @@ thirtyfour = { version = "0.36", optional = true, default-features = false, feat
 # by every test build.
 divan = { package = "codspeed-divan-compat", version = "4", optional = true }
 
+[build-dependencies]
+cfg_aliases = "0.2.2"
+
 [dev-dependencies]
 assert_cmd = "2.0.13"
 cc = "1.0"

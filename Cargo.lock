@@ -4693,6 +4693,7 @@ dependencies = [
  "cached",
  "cc",
  "celery",
+ "cfg_aliases",
  "chrono",
  "clap",
  "codspeed-divan-compat",

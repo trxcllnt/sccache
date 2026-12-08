@@ -18,7 +18,7 @@ pub use self::client::Client;
 #[cfg(feature = "dist-server")]
 pub use self::scheduler::{ClientAuthCheck, ClientClaims, Scheduler};
 
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 pub use self::common::bincode_req_fut;
 
 pub use self::common::{bincode_deserialize, bincode_serialize};
@@ -72,7 +72,7 @@ mod common {
         }
     }
 
-    #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+    #[cfg(any_dist)]
     pub async fn bincode_req_fut<T: serde::de::DeserializeOwned + 'static>(
         req: reqwest::RequestBuilder,
     ) -> Result<T> {
@@ -82,7 +82,7 @@ mod common {
 
     // Kept apart from `bincode_req_fut` so sending the request and checking the
     // response aren't instantiated once per response type.
-    #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+    #[cfg(any_dist)]
     async fn bincode_req_bytes(req: reqwest::RequestBuilder) -> Result<bytes::Bytes> {
         let res = match req.send().await {
             Ok(res) => res,
