@@ -1848,6 +1848,7 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+#[cfg(feature = "reqwest")]
 pub fn new_reqwest_client<'a, C>(config: C) -> reqwest::Client
 where
     C: Into<Option<&'a crate::config::client::dist::Networking>>,
