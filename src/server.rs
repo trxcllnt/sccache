@@ -454,7 +454,7 @@ pub fn start_server<C: AsRef<ClientConfig>>(
             .await
     });
 
-    let storage = storage.or_else(|err| {
+    let (storage, cache_mode) = storage.or_else(|err| {
         notify_server_startup(
             notify.as_ref(),
             ServerStartup::Err {
@@ -477,6 +477,7 @@ pub fn start_server<C: AsRef<ClientConfig>>(
                     storage,
                     Duration::from_secs(config.cache.read_timeout_secs),
                     config.cache.write_timeout_secs.map(Duration::from_secs),
+                    cache_mode,
                 );
                 Ok((
                     srv.local_addr().unwrap(),
@@ -500,6 +501,7 @@ pub fn start_server<C: AsRef<ClientConfig>>(
                     storage,
                     Duration::from_secs(config.cache.read_timeout_secs),
                     config.cache.write_timeout_secs.map(Duration::from_secs),
+                    cache_mode,
                 );
                 Ok((
                     srv.local_addr().unwrap(),
@@ -524,6 +526,7 @@ pub fn start_server<C: AsRef<ClientConfig>>(
                     storage,
                     Duration::from_secs(config.cache.read_timeout_secs),
                     config.cache.write_timeout_secs.map(Duration::from_secs),
+                    cache_mode,
                 );
                 Ok((
                     srv.local_addr()
@@ -583,6 +586,7 @@ impl<C: CommandCreatorSync> SccacheServer<crate::net::Listener, C> {
         storage: Arc<dyn Storage>,
         cache_read_timeout: Duration,
         cache_write_timeout: Option<Duration>,
+        cache_mode: CacheMode,
     ) -> Result<Self> {
         let addr = crate::net::SocketAddr::with_port(port);
         let listener = util::block_on(
@@ -598,6 +602,7 @@ impl<C: CommandCreatorSync> SccacheServer<crate::net::Listener, C> {
             storage,
             cache_read_timeout,
             cache_write_timeout,
+            cache_mode,
         ))
     }
 }
@@ -612,6 +617,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         storage: Arc<dyn Storage>,
         cache_read_timeout: Duration,
         cache_write_timeout: Option<Duration>,
+        cache_mode: CacheMode,
     ) -> Self {
         // Prepare the service which we'll use to service all incoming TCP
         // connections.
@@ -623,6 +629,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             storage,
             cache_read_timeout,
             cache_write_timeout,
+            cache_mode,
             &client,
             pool,
             tx,
@@ -978,6 +985,9 @@ where
     /// Cache storage.
     pub storage: Arc<dyn Storage>,
 
+    /// Access mode selected when this service was constructed.
+    effective_cache_mode: CacheMode,
+
     /// Limits the number of concurrent pending compilations
     pending_compilations_limit: u64,
     /// The count of currently queued compile requests.
@@ -1175,7 +1185,7 @@ where
                         cache_type_name: storage.cache_type_name().to_owned(),
                         enabled: storage.enabled(),
                         basedirs: storage.basedirs().to_vec(),
-                        cache_mode: storage.check().await.unwrap_or(CacheMode::ReadWrite),
+                        cache_mode: me.effective_cache_mode.to_string(),
                         max_size: storage.max_size().await.unwrap_or(None),
                     };
                     Ok(Message::WithoutBody(Response::StorageHandshake(info)))
@@ -1256,6 +1266,7 @@ where
         storage: Arc<dyn Storage>,
         cache_read_timeout: Duration,
         cache_write_timeout: Option<Duration>,
+        effective_cache_mode: CacheMode,
         client: &jobserver::Client,
         rt: tokio::runtime::Handle,
         tx: mpsc::Sender<ServerMessage>,
@@ -1283,6 +1294,7 @@ where
             compiler_info_queue,
             cache_read_timeout,
             cache_write_timeout: cache_write_timeout.unwrap_or(cache_read_timeout),
+            effective_cache_mode,
             rt,
             creator,
             tx,
@@ -1321,6 +1333,7 @@ where
             compiler_info_queue,
             cache_read_timeout: Duration::from_secs(60),
             cache_write_timeout: Duration::from_secs(60),
+            effective_cache_mode: CacheMode::ReadWrite,
             rt,
             creator,
             tx,
@@ -1375,6 +1388,7 @@ where
             compiler_info_queue,
             cache_read_timeout: Duration::from_secs(60),
             cache_write_timeout: Duration::from_secs(60),
+            effective_cache_mode: CacheMode::ReadWrite,
             rt: rt.clone(),
             creator,
             tx,
@@ -2685,7 +2699,7 @@ impl ServerInfo {
     }
 
     /// Print info to stdout in a human-readable format.
-    pub fn print(&self, advanced: bool) {
+    pub fn print(&self, advanced: bool, effective_cache_mode: Option<CacheMode>) {
         let (name_width, stat_width) = self.stats.print(&mut StdoutServerStatsWriter, advanced);
         println!(
             "{:<name_width$} {}",
@@ -2703,7 +2717,14 @@ impl ServerInfo {
                 );
             }
         }
-
+        if advanced && let Some(cache_mode) = effective_cache_mode {
+            println!(
+                "{:<name_width$} {:?}",
+                "Effective cache mode",
+                cache_mode,
+                name_width = name_width
+            );
+        }
         println!(
             "{:<name_width$} {}",
             "Base directories",
@@ -3194,6 +3215,44 @@ mod tests {
     const OTHER_STDERR: &[u8] = b"{\"artifact\":\"/t/libdep.rlib\",\"emit\":\"link\"}\n";
 
     type MockCreator = Arc<std::sync::Mutex<MockCommandCreator>>;
+
+    #[test]
+    fn storage_handshake_reports_installed_cache_mode() {
+        use crate::cache::disk::DiskCache;
+
+        let fixture = TestFixture::new();
+        let runtime = Runtime::new().unwrap();
+        let storage = Arc::new(DiskCache::new(
+            fixture.tempdir.path().join("cache-mode"),
+            u64::MAX,
+            CacheMode::ReadWrite,
+            vec![],
+        ));
+        let client = jobserver::Client::new_num(1);
+        let (tx, _rx) = mpsc::channel(1);
+        let (_wait, info) = WaitUntilZero::new();
+        let service = SccacheService::<MockCreator>::new(
+            DistClientContainer::new_disabled(),
+            storage,
+            Duration::from_secs(60), // cache_read_timeout
+            None,                    // cache_write_timeout
+            CacheMode::ReadOnly,
+            &client,
+            runtime.handle().clone(),
+            tx,
+            info,
+        );
+        let request: SccacheRequest = Message::WithoutBody(Request::StorageHandshake);
+        let response = runtime
+            .block_on(Arc::new(service).call(request))
+            .unwrap()
+            .into_inner();
+
+        let Response::StorageHandshake(handshake) = response else {
+            panic!("unexpected response: {response:?}");
+        };
+        assert_eq!(handshake.cache_mode, CacheMode::ReadOnly.to_string());
+    }
 
     fn mock_rustc_cache_miss(creator: &MockCreator, f: &TestFixture) {
         // rustc -vV

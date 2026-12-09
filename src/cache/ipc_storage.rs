@@ -158,7 +158,7 @@ impl Storage for IpcStorage {
     }
 
     async fn check(&self) -> Result<CacheMode> {
-        Ok(self.handshake.cache_mode)
+        CacheMode::try_from(self.handshake.cache_mode.as_str())
     }
 
     async fn location(&self) -> String {

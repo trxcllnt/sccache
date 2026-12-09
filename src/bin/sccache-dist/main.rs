@@ -114,27 +114,27 @@ fn run(command: Command) -> Result<()> {
                         .into(),
                     )?;
 
-                    let jobs = StorageKind::Compilations
+                    let (jobs, rw_mode) = StorageKind::Compilations
                         .create(&jobs, &[])
                         .await
                         .context("Failed to initialize jobs storage")?;
 
                     // Verify read/write access to jobs storage
-                    match jobs.check().await {
-                        Ok(CacheMode::ReadWrite) => {}
+                    match rw_mode {
+                        CacheMode::ReadWrite => {}
                         _ => {
                             bail!("Scheduler jobs storage must be read/write")
                         }
                     }
 
-                    let toolchains = StorageKind::Compilations
+                    let (toolchains, rw_mode) = StorageKind::Compilations
                         .create(&toolchains, &[])
                         .await
                         .context("Failed to initialize toolchain storage")?;
 
                     // Verify read/write access to toolchain storage
-                    match toolchains.check().await {
-                        Ok(CacheMode::ReadWrite) => {}
+                    match rw_mode {
+                        CacheMode::ReadWrite => {}
                         _ => {
                             bail!("Scheduler toolchain storage must be read/write")
                         }
@@ -219,27 +219,21 @@ fn run(command: Command) -> Result<()> {
                         .into(),
                     )?;
 
-                    let jobs = StorageKind::Compilations
+                    let (jobs, rw_mode) = StorageKind::Compilations
                         .create(&jobs, &[])
                         .await
                         .context("Failed to initialize jobs storage")?;
 
                     // Verify read/write access to jobs storage
-                    match jobs.check().await {
-                        Ok(CacheMode::ReadWrite) => {}
+                    match rw_mode {
+                        CacheMode::ReadWrite => {}
                         _ => {
                             bail!("Server jobs storage must be read/write")
                         }
                     }
 
-                    let toolchains = StorageKind::Compilations
+                    let (toolchains, _) = StorageKind::Compilations
                         .create(&toolchains, &[])
-                        .await
-                        .context("Failed to initialize toolchain storage")?;
-
-                    // Verify toolchain storage
-                    toolchains
-                        .check()
                         .await
                         .context("Failed to initialize toolchain storage")?;
 

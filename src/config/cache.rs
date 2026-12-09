@@ -1423,6 +1423,14 @@ pub enum CacheMode {
     ReadWrite,
 }
 
+impl<'a> TryFrom<&'a str> for CacheMode {
+    type Error = anyhow::Error;
+
+    fn try_from(rw_mode: &'a str) -> std::result::Result<Self, Self::Error> {
+        parse_cache_mode(rw_mode).map_err(|msg| anyhow!(msg))
+    }
+}
+
 impl fmt::Display for CacheMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -1,7 +1,6 @@
 use crate::{
     cache::GetPathResult,
     compiler::ColorMode,
-    config::CacheMode,
     mock_command::ProcessOutput,
     server::{DistInfo, ServerInfo, ServerStats},
 };
@@ -126,6 +125,6 @@ pub struct StorageHandshakeInfo {
     pub cache_type_name: String,
     pub enabled: bool,
     pub basedirs: Vec<Vec<u8>>,
-    pub cache_mode: CacheMode,
+    pub cache_mode: String,
     pub max_size: Option<u64>,
 }

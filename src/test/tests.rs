@@ -15,7 +15,7 @@
 use crate::{
     cache::disk::DiskCache,
     client::connect_to_server,
-    commands::{do_compile, request_shutdown, request_stats},
+    commands::{do_compile, request_shutdown, request_stats_with_cache_mode},
     config::CacheMode,
     jobserver::Client,
     mock_command::*,
@@ -91,6 +91,7 @@ where
             compilations_storage.clone(),
             Duration::from_secs(60),
             None,
+            CacheMode::ReadWrite,
         )
         .unwrap();
         let mut srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = srv;
@@ -164,7 +165,7 @@ fn test_server_stats() {
     // Connect to the server.
     let conn = connect_to_server(&addr).unwrap();
     // Ask it for stats.
-    let info = request_stats(conn).unwrap();
+    let (info, _cache_mode) = request_stats_with_cache_mode(conn).unwrap();
     assert_eq!(0, info.stats.compile_requests);
     // Include sccache ver (cli) to validate.
     assert_eq!(env!("CARGO_PKG_VERSION"), info.version);
@@ -206,6 +207,7 @@ fn test_server_unix_socket() {
                     storage,
                     Duration::from_secs(60),
                     None,
+                    CacheMode::ReadWrite,
                 );
             tx.send(srv.local_addr().unwrap()).unwrap();
             srv.run(futures::future::pending::<()>()).unwrap();
@@ -213,8 +215,8 @@ fn test_server_unix_socket() {
     });
     let addr = rx.recv().unwrap();
     assert!(matches!(&addr, crate::net::SocketAddr::Unix(p) if *p == socket_path));
-    let info = request_stats(connect_to_server(&addr).unwrap()).unwrap();
-    assert_eq!(0, info.stats.compile_requests);
+    let info = request_stats_with_cache_mode(connect_to_server(&addr).unwrap()).unwrap();
+    assert_eq!(0, info.0.stats.compile_requests);
     request_shutdown(connect_to_server(&addr).unwrap()).unwrap();
     handle.join().unwrap();
 }

@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use crate::{
-    cache::{IpcStorage, StorageKind},
+    cache::{IpcStorage, Storage, StorageKind},
     client::{ServerConnection, connect_to_server, connect_with_retry},
     cmdline::{Command, ConfigFormat, StatsFormat},
     compiler::{ColorMode, is_rmeta_artifact_notification},
-    config::ClientConfig,
+    config::{CacheMode, ClientConfig},
     errors::*,
     jobserver::Client,
     mock_command::{CommandChild, CommandCreatorSync, ProcessCommandCreator, RunCommand},
@@ -383,8 +383,7 @@ pub fn request_zero_stats(mut conn: ServerConnection) -> Result<()> {
     }
 }
 
-/// Send a `GetStats` request to the server, and return the `ServerInfo` request if successful.
-pub fn request_stats(mut conn: ServerConnection) -> Result<ServerInfo> {
+fn request_stats_on(conn: &mut ServerConnection) -> Result<ServerInfo> {
     debug!("request_stats");
     let response = conn.request(Request::GetStats).context(
         "Failed to send data to or receive data from server. Mismatch of client/server versions?",
@@ -394,6 +393,21 @@ pub fn request_stats(mut conn: ServerConnection) -> Result<ServerInfo> {
     } else {
         bail!("Unexpected server response!")
     }
+}
+
+pub(crate) fn request_stats_with_cache_mode(
+    mut conn: ServerConnection,
+) -> Result<(ServerInfo, CacheMode)> {
+    let stats = request_stats_on(&mut conn)?;
+    let response = conn
+        .request(Request::StorageHandshake)
+        .context("Failed to get effective cache mode from server")?;
+
+    let cache_mode = match response {
+        Response::StorageHandshake(info) => CacheMode::try_from(info.cache_mode.as_str())?,
+        _ => bail!("Unexpected server response!"),
+    };
+    Ok((stats, cache_mode))
 }
 
 /// Send a `DistStatus` request to the server, and return `DistStatus` if successful.
@@ -777,6 +791,7 @@ where
     let exe_path = crate::util::which_in(exe.as_os_str(), path.as_deref(), cwd)?;
     let conn = Arc::new(std::sync::Mutex::new(conn));
     let storage = IpcStorage::connect(conn.clone())?;
+    let cache_mode = runtime.block_on(storage.check())?;
     let (tx, _rx) = futures::channel::mpsc::channel(1);
     let (_, info) = server::WaitUntilZero::new();
     let service = server::SccacheService::<C>::new(
@@ -784,6 +799,7 @@ where
         Arc::new(storage),
         Duration::from_secs(60),
         None,
+        cache_mode,
         jobserver,
         runtime.handle().clone(),
         tx,
@@ -818,6 +834,28 @@ where
     Ok(exit_code)
 }
 
+#[derive(serde::Serialize)]
+struct StatsOutput<'a> {
+    #[serde(flatten)]
+    info: &'a ServerInfo,
+    effective_cache_mode: Option<CacheMode>,
+}
+
+fn empty_server_info(config: &ClientConfig) -> Result<ServerInfo> {
+    let runtime = new_client_runtime()?;
+    util::block_on(&runtime, async {
+        let compilations_storage = StorageKind::Compilations
+            .create(&config.cache, &config.basedirs)
+            .await?
+            .0;
+        ServerInfo::new(
+            ServerStats::default(),
+            Some(compilations_storage).as_deref(),
+        )
+        .await
+    })
+}
+
 /// Run `cmd` and return the process exit status.
 pub fn run_command(cmd: Command) -> Result<i32> {
     match cmd {
@@ -834,27 +872,25 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         Command::ShowStats(fmt, advanced) => {
             trace!("Command::ShowStats({fmt:?})");
             let config = ClientConfig::load()?;
-            let stats = match connect_to_server(&get_addr()) {
-                Ok(srv) => request_stats(srv).context("failed to get stats from server")?,
+            let (stats, effective_cache_mode) = match connect_to_server(&get_addr()) {
+                Ok(srv) => {
+                    let (info, cache_mode) = request_stats_with_cache_mode(srv)
+                        .context("failed to get stats from server")?;
+                    (info, Some(cache_mode))
+                }
                 // If there is no server, spawning a new server would start with zero stats
                 // anyways, so we can just return (mostly) empty stats directly.
-                Err(_) => {
-                    let runtime = new_client_runtime()?;
-                    util::block_on(&runtime, async {
-                        let compilations_storage = StorageKind::Compilations
-                            .create(&config.cache, &config.basedirs)
-                            .await?;
-                        ServerInfo::new(
-                            ServerStats::default(),
-                            Some(compilations_storage).as_deref(),
-                        )
-                        .await
-                    })?
-                }
+                Err(_) => (empty_server_info(&config)?, None),
             };
             match fmt {
-                StatsFormat::Text => stats.print(advanced),
-                StatsFormat::Json => serde_json::to_writer(&mut io::stdout(), &stats)?,
+                StatsFormat::Text => stats.print(advanced, effective_cache_mode),
+                StatsFormat::Json => serde_json::to_writer(
+                    &mut io::stdout(),
+                    &StatsOutput {
+                        info: &stats,
+                        effective_cache_mode,
+                    },
+                )?,
             }
         }
         Command::DebugDependenciesCacheEntries(key) => {
@@ -864,7 +900,8 @@ pub fn run_command(cmd: Command) -> Result<i32> {
             util::block_on(&runtime, async {
                 let storage = StorageKind::Compilations
                     .create(&config.cache, &config.basedirs)
-                    .await?;
+                    .await?
+                    .0;
                 match crate::compiler::SourceFileDeps::get(storage.as_ref(), &key).await {
                     Err(err) => {
                         eprintln!(
@@ -938,7 +975,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
             println!("Stopping sccache server...");
             let server = connect_to_server(&get_addr()).context("couldn't connect to server")?;
             let stats = request_shutdown(server)?;
-            stats.print(false);
+            stats.print(false, None);
         }
         Command::ZeroStats => {
             trace!("Command::ZeroStats");
@@ -1143,6 +1180,24 @@ mod test {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn stats_output_serializes_effective_cache_mode() {
+        let runtime = make_runtime();
+        let info = runtime
+            .block_on(ServerInfo::new(ServerStats::default(), None))
+            .unwrap();
+        let output = serde_json::to_value(StatsOutput {
+            info: &info,
+            effective_cache_mode: Some(CacheMode::ReadOnly),
+        })
+        .unwrap();
+
+        assert_eq!(
+            output.get("effective_cache_mode"),
+            serde_json::to_value(CacheMode::ReadOnly).ok().as_ref()
+        );
     }
 
     /// A `Connection` that immediately returns EOF on reads and discards writes.

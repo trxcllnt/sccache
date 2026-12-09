@@ -531,7 +531,7 @@ impl StorageBuilder {
         Self { skip_check, ..self }
     }
 
-    pub async fn build(self) -> Result<Arc<dyn Storage>> {
+    pub async fn build(self) -> Result<(Arc<dyn Storage>, CacheMode)> {
         let Self {
             basedirs,
             enabled,
@@ -546,7 +546,7 @@ impl StorageBuilder {
         if !enabled {
             // If a storage was configured but was disabled,
             // return a stub disabled Storage implementation
-            return Ok(NoStorage::create());
+            return Ok((NoStorage::create(), CacheMode::ReadOnly));
         }
 
         let rw_mode = rw_mode.unwrap_or_default();
@@ -575,21 +575,21 @@ impl StorageBuilder {
 
                     info!("Created {rw_mode} {name} storage");
 
-                    Ok(storage)
+                    Ok((storage, rw_mode))
                 })
                 .boxed()
         };
 
         #[cfg(not(feature = "watcher"))]
-        let storage = create_storage(storage_kind, basedirs).await?;
+        let (storage, rw_mode) = create_storage(storage_kind, basedirs).await?;
         #[cfg(feature = "watcher")]
-        let storage = cache::watch::WatchStorage::from(
+        let (storage, rw_mode) = cache::watch::WatchStorage::from(
             move || create_storage(storage_kind, basedirs.clone()),
             &watch_paths,
         )
         .await?;
 
-        Ok(storage)
+        Ok((storage, rw_mode))
     }
 }
 
@@ -1113,7 +1113,7 @@ impl StorageKind {
         &self,
         args: S,
         basedirs: &[Vec<u8>],
-    ) -> Result<Arc<dyn Storage>>
+    ) -> Result<(Arc<dyn Storage>, CacheMode)>
     where
         I: Iterator<Item = Result<StorageBuilder>>,
     {
@@ -1143,12 +1143,19 @@ impl StorageKind {
         }
 
         // If any caches are enabled, remove the disabled ones
-        caches.retain(|c| c.enabled());
+        caches.retain(|(storage, _)| storage.enabled());
 
-        let storage = if caches.len() == 1 {
+        let (storage, rw_mode) = if caches.len() == 1 {
             caches[0].clone()
         } else if caches.len() > 1 {
-            Arc::new(MultiLevelStorage::with_write_error_policy(caches, write_policy).await)
+            let caches = caches.into_iter().map(|(storage, _)| storage).collect();
+            let storage = MultiLevelStorage::with_write_error_policy(caches, write_policy).await;
+            let rw_mode = if skip_check {
+                CacheMode::ReadWrite
+            } else {
+                storage.check().await?
+            };
+            (Arc::new(storage) as Arc<dyn Storage>, rw_mode)
         } else {
             // If we build only with `cargo build --no-default-features`
             // only use sccache with a local cache (no remote storage)
@@ -1174,7 +1181,7 @@ impl StorageKind {
             storage
         };
 
-        Ok(storage)
+        Ok((storage, rw_mode))
     }
 }
 
@@ -1271,7 +1278,8 @@ mod test {
                 let storage = StorageKind::Compilations
                     .create(&config.cache, &[])
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .0;
                 storage.put("test1", "entry".into()).await.unwrap();
             });
         }
@@ -1283,7 +1291,8 @@ mod test {
                 let storage = StorageKind::Compilations
                     .create(&config.cache, &[])
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .0;
                 assert_eq!(
                     storage
                         .put("test1", "entry".into())

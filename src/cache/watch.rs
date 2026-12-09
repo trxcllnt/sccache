@@ -33,13 +33,15 @@ pub struct WatchStorage {
 }
 
 impl WatchStorage {
-    pub async fn from<T>(create: T, paths: &[PathBuf]) -> Result<Arc<dyn Storage>>
+    pub async fn from<T>(create: T, paths: &[PathBuf]) -> Result<(Arc<dyn Storage>, CacheMode)>
     where
-        T: Fn() -> Pin<Box<dyn Future<Output = Result<Arc<dyn Storage>>> + Send>> + Send + 'static,
+        T: Fn() -> Pin<Box<dyn Future<Output = Result<(Arc<dyn Storage>, CacheMode)>> + Send>>
+            + Send
+            + 'static,
     {
-        let storage = create().await?;
+        let (storage, rw_mode) = create().await?;
         if !storage.enabled() {
-            return Ok(storage);
+            return Ok((storage, rw_mode));
         }
         let paths = Self::dirs_and_paths(paths);
         if paths.is_empty() {
@@ -47,18 +49,19 @@ impl WatchStorage {
                 "No paths to watch for {} storage",
                 storage.cache_type_name()
             );
-            return Ok(storage);
+            return Ok((storage, rw_mode));
         }
         let basedirs = storage.basedirs().to_vec();
         let cache_type_name = storage.cache_type_name();
         let storage = Arc::new(futures::lock::Mutex::new(storage));
         let watcher = Self::watch(create, storage.clone(), paths)?;
-        Ok(Arc::new(Self {
+        let storage = Arc::new(Self {
             basedirs,
             cache_type_name,
             storage,
             watcher,
-        }))
+        });
+        Ok((storage, rw_mode))
     }
 
     fn dirs_and_paths(paths: &[PathBuf]) -> Vec<(PathBuf, Vec<OsString>)> {
@@ -94,7 +97,9 @@ impl WatchStorage {
         dirs: Vec<(PathBuf, Vec<OsString>)>,
     ) -> Result<notify::Debouncer<RecommendedWatcher, RecommendedCache>>
     where
-        T: Fn() -> Pin<Box<dyn Future<Output = Result<Arc<dyn Storage>>> + Send>> + Send + 'static,
+        T: Fn() -> Pin<Box<dyn Future<Output = Result<(Arc<dyn Storage>, CacheMode)>> + Send>>
+            + Send
+            + 'static,
     {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<DebounceEventResult>();
 
@@ -201,7 +206,7 @@ impl WatchStorage {
             while changes.next().await.is_some() {
                 let mut guard = storage.lock().await;
                 match create().await {
-                    Ok(storage) => *guard = storage,
+                    Ok((storage, _)) => *guard = storage,
                     Err(err) => {
                         error!("Failed to recreate storage: {err:?}");
                     }
