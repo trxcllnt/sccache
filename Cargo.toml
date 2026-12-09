@@ -312,6 +312,7 @@ oss = [
   "reqwest",
 ]
 redis = ["url", "opendal/services-redis", "opendal-layer-logging"]
+reqwest = ["dep:reqwest", "dep:rustls-native-certs"]
 s3 = [
   "opendal/services-s3",
   "opendal-layer-logging",
@@ -340,7 +341,6 @@ dist-client = [
   "reqwest",
   "url",
   "sha2",
-  "rustls-native-certs",
 ]
 # Enables the sccache-dist binary
 dist-server = [
@@ -366,7 +366,6 @@ dist-server = [
   "tracing-subscriber",
   "tracing",
   "version-compare",
-  "rustls-native-certs",
 ]
 # Enables dist tests with external requirements
 dist-tests = ["dist-client", "dist-server", "dep:thirtyfour"]
