@@ -2667,6 +2667,7 @@ mod test {
     use crate::compiler::*;
     use crate::mock_command::*;
     use crate::test::utils::*;
+    use crate::util::exit_status_from_code;
     use fs_err as fs;
     use std::collections::HashMap;
     #[cfg(unix)]
@@ -3824,7 +3825,7 @@ mod test {
         ProcessOutput {
             status: signal
                 .map(exit_status)
-                .unwrap_or_else(|| exit_code_status(retcode.unwrap_or(0)))
+                .unwrap_or_else(|| exit_status_from_code(retcode.unwrap_or(0)))
                 .into(),
             stdout: b"out".to_vec(),
             stderr: b"err".to_vec(),
@@ -3886,19 +3887,22 @@ mod test {
 
     #[test]
     fn test_aggregate_output_keeps_first_failure() {
-        let ok = exit_code_status(0);
+        let ok = exit_status_from_code(0);
 
         let all_ok = aggregate_output(output_with(ok, "a"), output_with(ok, "b"));
         assert!(all_ok.status.success());
         assert_eq!(all_ok.stdout, b"ab");
         assert_eq!(all_ok.stderr, b"ab");
 
-        let failed = aggregate_output(output_with(ok, "a"), output_with(exit_code_status(2), "b"));
+        let failed = aggregate_output(
+            output_with(ok, "a"),
+            output_with(exit_status_from_code(2), "b"),
+        );
         assert_eq!(failed.status.code(), Some(2));
 
         let first = aggregate_output(
-            output_with(exit_code_status(3), "a"),
-            output_with(exit_code_status(5), "b"),
+            output_with(exit_status_from_code(3), "a"),
+            output_with(exit_status_from_code(5), "b"),
         );
         assert_eq!(first.status.code(), Some(3));
         assert_eq!(first.stdout, b"ab");
@@ -3908,7 +3912,7 @@ mod test {
     #[test]
     fn test_aggregate_output_keeps_signal() {
         let killed = aggregate_output(
-            output_with(exit_code_status(0), "a"),
+            output_with(exit_status_from_code(0), "a"),
             output_with(exit_status(9), "b"),
         );
         assert_eq!(killed.status.signal(), Some(9));
