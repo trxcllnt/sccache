@@ -62,7 +62,7 @@ async fn with_dist_client(
 }
 
 /// The stats that show where a client's compilations ran.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 struct DistStats {
     dist_compiles: usize,
     dist_errors: u64,
@@ -116,7 +116,7 @@ async fn compile(
     source_file: &str,
     obj_file: &str,
     dep_file: &str,
-) -> Result<()> {
+) -> Result<Output> {
     tokio::process::Command::from(client.cmd())
         .args(compiler_args)
         .arg(tmpdir.join(source_file))
@@ -132,7 +132,6 @@ async fn compile(
         .output()
         .await
         .map_err(Into::into)
-        .and_then(check_output)
 }
 
 async fn cc_compile(client: &SccacheClient, tmpdir: &Path) -> Result<()> {
@@ -155,6 +154,7 @@ async fn cc_compile(client: &SccacheClient, tmpdir: &Path) -> Result<()> {
         "x.o.d",
     )
     .await
+    .and_then(check_output)
 }
 
 #[cfg(target_os = "linux")]
@@ -185,6 +185,7 @@ async fn nvcc_compile(
         "x.cu.o.d",
     )
     .await
+    .and_then(check_output)
 }
 
 #[cfg(target_os = "linux")]
@@ -236,6 +237,7 @@ async fn stdpar_compile(client: &SccacheClient, compiler: &Compiler, tmpdir: &Pa
         "x.cpp.o.d",
     )
     .await
+    .and_then(check_output)
 }
 
 async fn rust_compile(client: &SccacheClient, tmpdir: &Path) -> Result<Output> {
@@ -581,6 +583,74 @@ async fn test_dist_cpp_preprocesspr_cache_bug_2173(message_broker: &str) -> Resu
     let data_b = std::fs::read(&obj_path)?;
 
     assert!(data_a == data_b, "object files don't match");
+
+    Ok(())
+}
+
+// A compile error on the build server reached the client as "Compiler killed by signal 1" with exit
+// code 254 instead of the compiler's exit code.
+#[test_case("rabbitmq" ; "with rabbitmq")]
+#[test_case("redis" ; "with redis")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dist_cpp_failed_compile(message_broker: &str) -> Result<()> {
+    let test_name = format!("test_dist_cpp_failed_compile_{message_broker}");
+    let system = DistSystem::builder()
+        .with_name(&test_name)
+        .with_scheduler()
+        .with_server()
+        .with_message_broker(message_broker)
+        .build()
+        .await?;
+
+    let client = dist_client(&system, 0)?;
+    let tmpdir = system.test_dir();
+
+    // An error the compiler finds, not the preprocessor: preprocessing runs locally, so an
+    // `#error` would fail before anything is sent to the build server.
+    write_source(
+        tmpdir,
+        "fail.c",
+        "int x() { return sccache_dist_test_undeclared; }",
+    );
+
+    let output = compile(
+        &client,
+        tmpdir,
+        [
+            std::env::var_os("CC").unwrap_or_else(|| "gcc".into()),
+            "-c".into(),
+        ],
+        "fail.c",
+        "fail.o",
+        "fail.o.d",
+    )
+    .await?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(!stdout.contains("killed by signal"), "stdout: {stdout}");
+    assert!(
+        stderr.contains("sccache_dist_test_undeclared"),
+        "stderr: {stderr}"
+    );
+
+    assert_eq!(
+        DistStats {
+            compilations: 0,
+            ..DistStats::distributed(1)
+        },
+        DistStats::of(&client)?
+    );
+    assert_eq!(
+        1,
+        client.stats()?.compile_fails,
+        "compile_fails should be 1"
+    );
 
     Ok(())
 }

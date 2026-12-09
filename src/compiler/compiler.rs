@@ -4154,10 +4154,10 @@ LLVM version: 6.0",
             CacheMode::ReadWrite,
             vec![],
         ));
-        // Write a dummy input file so the dependencies cache can work
-        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
         let service = SccacheService::mock_with_storage(storage.clone(), pool.clone());
 
+        // Write a dummy input file so the dependencies cache can work
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
         // Pretend to be GCC.
         next_command(
             &creator,
@@ -4571,12 +4571,12 @@ LLVM version: 6.0",
         let gcc = f.mk_bin("gcc").unwrap();
         let runtime = Runtime::new().unwrap();
         let pool = runtime.handle().clone();
-        // Write a dummy input file so the dependencies cache can work
-        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
         // Make our storage wait 2ms for each get/put operation.
         let storage_delay = Duration::from_millis(2);
         let storage = Arc::new(MockStorage::new(Some(storage_delay), true));
         let service = SccacheService::mock_with_storage(storage.clone(), pool.clone());
+        // Write a dummy input file so the dependencies cache can work
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
         // Pretend to be GCC.
         next_command(
             &creator,
@@ -4852,15 +4852,10 @@ LLVM version: 6.0",
         ));
         let service = SccacheService::mock_with_storage(storage.clone(), pool.clone());
 
-        // Pretend to be GCC.  Also inject a fake object file that the subsequent
-        // preprocessor failure should remove.
-        // let obj = f.tempdir.path().join("foo.o");
         // Write a dummy input file so the dependencies cache can work
         std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
-        // let o = obj.clone();
+        // Pretend to be GCC
         next_command_calls(&creator, move |_| {
-            // let mut f = File::create(&o)?;
-            // f.write_all(b"file contents")?;
             Ok(MockChild::new(exit_status(0), "compiler_id=gcc", ""))
         });
         next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
@@ -4895,8 +4890,6 @@ LLVM version: 6.0",
         .wait()
         .unwrap()
         .0;
-        // // We should now have a fake object file.
-        // assert!(fs::metadata(&obj).is_ok());
         // The preprocessor invocation.
         const PREPROCESSOR_STDERR: &[u8] = b"something went wrong";
         next_command(
@@ -4933,8 +4926,116 @@ LLVM version: 6.0",
             str::from_utf8(PREPROCESSOR_STDERR),
             str::from_utf8(&res.stderr)
         );
-        // // Errors in preprocessing should remove the object file.
-        // assert!(fs::metadata(&obj).is_err());
+    }
+
+    // A compile that fails on the build server has to reach the client with its exit code; it used
+    // to arrive as "killed by signal 1".
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_compiler_get_cached_or_compile_dist_failed_compile() {
+        drop(env_logger::try_init());
+        let pending = crate::server::SccacheGauge::default();
+        let creator = new_creator();
+        let f = TestFixture::new();
+        let gcc = f.mk_bin("gcc").unwrap();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        let storage = Arc::new(DiskCache::new(
+            f.tempdir.path().join("cache"),
+            u64::MAX,
+            CacheMode::ReadWrite,
+            vec![],
+        ));
+        // Write a dummy input file so the dependencies cache can work
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
+        // Pretend to be GCC.
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
+        );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+        // Try to read gcc implicit specfiles
+        next_command(&creator, Ok(MockChild::new(exit_status(0), "", "")));
+        // Try to read -march=native
+        next_command(
+            &creator,
+            Ok(MockChild::new(
+                exit_status(0),
+                [
+                    "  -mandroid                   		[disabled]",
+                    "  -march=                     		znver2",
+                    "  -masm=                      		att",
+                    "  -mtune-ctrl=                		",
+                    "  -mtune=                     		znver2",
+                    "  -muclibc                    		[disabled]",
+                ]
+                .join("\n"),
+                "",
+            )),
+        );
+        let c = get_compiler_info(
+            creator.clone(),
+            &gcc,
+            f.tempdir.path(),
+            &[],
+            &[],
+            &pool,
+            None,
+        )
+        .wait()
+        .unwrap()
+        .0;
+
+        const COMPILER_STDERR: &[u8] = b"foo.c:1: error: expected ';'";
+        let dep = f.tempdir.path().join("foo.d");
+        // The generate_hash_key preprocessor invocation.
+        let d = dep.clone();
+        next_command_calls(&creator, move |_| {
+            // Pretend to preprocess something.
+            let mut f = File::create(&d)?;
+            f.write_all(b"foo.o :")?;
+            Ok(MockChild::new(exit_status(0), "preprocessor", ""))
+        });
+        // The inputs_packager preprocessor invocation.
+        next_command(&creator, Ok(MockChild::new(exit_status(0), "", "")));
+
+        let dist_client =
+            test_dist::OneshotClient::new(1, vec![], COMPILER_STDERR.to_owned(), true);
+        let service = server::SccacheService::mock_with_dist_client(
+            dist_client.clone(),
+            storage.clone(),
+            pool.clone(),
+        );
+        let cwd = f.tempdir.path();
+        let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
+        let hasher = match c.parse_arguments(&arguments, cwd, &[], &[]) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let (cached, res) = runtime
+            .block_on(async {
+                hasher
+                    .get_cached_or_compile(
+                        &service,
+                        Some(dist_client.clone()),
+                        creator.clone(),
+                        arguments.clone(),
+                        cwd.to_path_buf(),
+                        vec![],
+                        CacheControl::Default,
+                        pool.clone(),
+                        pending.increment(),
+                    )
+                    .await
+            })
+            .unwrap();
+        match cached {
+            CompileResult::CompileFailed(DistType::Ok(_), _) => {}
+            _ => panic!("Unexpected compile result: {:?}", cached),
+        }
+        assert_eq!(res.status.code(), Some(1));
+        assert_eq!(res.status.signal(), None);
+        assert!(res.stderr.ends_with(COMPILER_STDERR));
     }
 
     #[test]
@@ -4953,14 +5054,14 @@ LLVM version: 6.0",
             test_dist::ErrorSubmitToolchainClient::new(),
             test_dist::ErrorRunJobClient::new(),
         ];
-        // Write a dummy input file so the dependencies cache can work
-        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
         let storage = Arc::new(DiskCache::new(
             f.tempdir.path().join("cache"),
             u64::MAX,
             CacheMode::ReadWrite,
             vec![],
         ));
+        // Write a dummy input file so the dependencies cache can work
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
         // Pretend to be GCC.
         next_command(
             &creator,
