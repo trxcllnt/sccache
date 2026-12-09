@@ -17,11 +17,11 @@ use crate::{config::CacheMode, errors::*};
 use opendal::Operator;
 use opendal::{OperationContext, services::Gcs};
 use opendal_layer_logging::LoggingLayer;
-use reqwest::Client;
 use serde::Deserialize;
 use url::Url;
 
-use super::http_client::set_user_agent;
+use super::http_client::new_http_transport;
+use crate::util::new_reqwest_client;
 
 fn rw_to_scope(mode: CacheMode) -> &'static str {
     match mode {
@@ -74,7 +74,7 @@ impl GCSCache {
         }
 
         let op = Operator::new(builder)?
-            .with_context(OperationContext::new().with_http_transport(set_user_agent()))
+            .with_context(OperationContext::new().with_http_transport(new_http_transport()?))
             .layer(LoggingLayer::default());
         Ok(op)
     }
@@ -92,9 +92,7 @@ impl GCSCache {
 async fn fetch_taskcluster_token(url: &str, scope: &str) -> Result<String> {
     debug!("gcs: start to load token from: {url}");
 
-    let user_agent = format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-    crate::util::install_crypto_provider();
-    let client = Client::builder().user_agent(user_agent).build()?;
+    let client = new_reqwest_client(None);
     let res = client.get(url).send().await?;
 
     if res.status().is_success() {

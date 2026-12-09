@@ -3150,6 +3150,26 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
 
+    // #[cfg(all(any_dist, target_os = "linux"))]
+    // #[test]
+    // #[serial_test::serial(reqwest_tls_env)]
+    // fn blocking_http_client_builds_with_invalid_native_ca_paths() -> reqwest::Result<()> {
+    //     temp_env::with_vars(
+    //         [
+    //             ("SSL_CERT_FILE", Some("/sccache-test-no-cert-file.crt")),
+    //             ("SSL_CERT_DIR", Some("/sccache-test-no-cert-dir")),
+    //         ],
+    //         || {
+    //             assert!(
+    //                 reqwest::Client::builder().build().is_err(),
+    //                 "test environment must reproduce the empty native trust-store failure"
+    //             );
+    //             super::new_reqwest_client(None);
+    //             Ok(())
+    //         },
+    //     )
+    // }
+
     #[test]
     fn test_resolve_compiler_avoiding_ccache_filters_path() {
         use std::env;
