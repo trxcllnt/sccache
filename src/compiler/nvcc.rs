@@ -2331,7 +2331,7 @@ fn remap_generated_filenames(
 async fn run_nvcc_subcommand<T>(
     creator: &T,
     output_path: &Path,
-    cmd: NvccGeneratedSubcommand,
+    cmd: &NvccGeneratedSubcommand,
 ) -> Result<ProcessOutput>
 where
     T: CommandCreatorSync,
@@ -2346,7 +2346,10 @@ where
 
     let mut cmd = creator.clone().new_command_sync(exe);
 
-    cmd.args(&args).current_dir(cwd).env_clear().envs(env_vars);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env_vars.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())));
 
     trace!("[{}]: run_nvcc_subcommand: {cmd}", output_path.display());
 
@@ -2376,9 +2379,11 @@ where
             .collect::<Vec<_>>();
 
         let out = match cmd.kind {
-            NvccSubcommandKind::Other => run_nvcc_subcommand(creator, output_path, cmd)
+            NvccSubcommandKind::Other => run_nvcc_subcommand(creator, output_path, &cmd)
                 .await
-                .unwrap_or_else(error_to_output),
+                .map_or_else(error_to_output, |out| {
+                    compile_result_to_output(&cmd.exe, out)
+                }),
             NvccSubcommandKind::Compile | NvccSubcommandKind::Preprocess => {
                 trace!(
                     "[{}]: run_commands_sequential: {cmd}",
@@ -2411,11 +2416,12 @@ where
                                 pending,
                             )
                             .await
-                            .map_or_else(error_to_output, |res| res.output),
-                        _ => run_nvcc_subcommand(creator, output_path, cmd)
-                            .await
-                            .unwrap_or_else(error_to_output),
-                    },
+                            .map(|res| res.output),
+                        _ => run_nvcc_subcommand(creator, output_path, &cmd).await,
+                    }
+                    .map_or_else(error_to_output, |out| {
+                        compile_result_to_output(&cmd.exe, out)
+                    }),
                 }
             }
         };
@@ -2500,6 +2506,24 @@ fn error_to_output(err: Error) -> ProcessOutput {
         Ok(ProcessError(out)) => out,
         Err(err) => ProcessOutput::new(1, vec![], err.to_string().into_bytes()),
     }
+}
+
+fn compile_result_to_output(exe: &Path, output: ProcessOutput) -> ProcessOutput {
+    if output.signal().is_some() {
+        let mut desc = output.status.desc();
+        let exe_name = exe.file_stem().unwrap().to_string_lossy();
+        if !desc.contains(exe_name.as_ref()) {
+            desc = format!("{exe_name} {desc}");
+        }
+        desc.push('\n');
+        return ProcessOutput {
+            status: output.status,
+            stdout: output.stdout,
+            stderr: [desc.as_bytes(), &output.stderr].concat(),
+        };
+    }
+
+    output
 }
 
 counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
@@ -3794,5 +3818,100 @@ mod test {
         assert!(command_groups[3][2].exe.as_os_str().contains("gcc"));
 
         Ok(())
+    }
+
+    fn compile_finished(retcode: Option<i32>, signal: Option<i32>) -> ProcessOutput {
+        ProcessOutput {
+            status: signal
+                .map(exit_status)
+                .unwrap_or_else(|| exit_code_status(retcode.unwrap_or(0)))
+                .into(),
+            stdout: b"out".to_vec(),
+            stderr: b"err".to_vec(),
+        }
+    }
+
+    fn output_with(status: std::process::ExitStatus, text: &str) -> ProcessOutput {
+        ProcessOutput {
+            status: status.into(),
+            stdout: text.into(),
+            stderr: text.into(),
+        }
+    }
+
+    #[test]
+    fn test_compile_result_to_output_exit_codes() {
+        let ok = compile_result_to_output(Path::new("ptxas"), compile_finished(Some(0), None));
+        assert!(ok.status.success());
+
+        let failed = compile_result_to_output(Path::new("ptxas"), compile_finished(Some(1), None));
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(failed.stdout, b"out");
+        assert_eq!(failed.stderr, b"err");
+    }
+
+    // The server answers a subcommand that failed inside sccache (e.g. `Missing "cubin" file
+    // output`) with -2, which used to reach the user as "Compiler killed by signal 126".
+    #[cfg(unix)]
+    #[test]
+    fn test_compile_result_to_output_fatal_error_is_not_a_signal() {
+        let output = compile_result_to_output(Path::new("ptxas"), compile_finished(Some(-2), None));
+        assert!(!output.status.success());
+        assert_eq!(output.status.signal(), None);
+        assert_eq!(output.status.code(), Some(254));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compile_result_to_output_signal() {
+        let output =
+            compile_result_to_output(Path::new("/usr/bin/ptxas"), compile_finished(None, Some(9)));
+        assert_eq!(output.status.signal(), Some(9));
+        assert_eq!(output.status.code(), None);
+        assert!(
+            output
+                .stderr
+                .starts_with(b"ptxas terminated by signal: 9 (SIGKILL)")
+        );
+    }
+
+    #[test]
+    fn test_error_to_output_exit_code() {
+        let output = error_to_output(anyhow!("no such compiler"));
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"no such compiler");
+        #[cfg(unix)]
+        assert_eq!(output.status.signal(), None);
+    }
+
+    #[test]
+    fn test_aggregate_output_keeps_first_failure() {
+        let ok = exit_code_status(0);
+
+        let all_ok = aggregate_output(output_with(ok, "a"), output_with(ok, "b"));
+        assert!(all_ok.status.success());
+        assert_eq!(all_ok.stdout, b"ab");
+        assert_eq!(all_ok.stderr, b"ab");
+
+        let failed = aggregate_output(output_with(ok, "a"), output_with(exit_code_status(2), "b"));
+        assert_eq!(failed.status.code(), Some(2));
+
+        let first = aggregate_output(
+            output_with(exit_code_status(3), "a"),
+            output_with(exit_code_status(5), "b"),
+        );
+        assert_eq!(first.status.code(), Some(3));
+        assert_eq!(first.stdout, b"ab");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_aggregate_output_keeps_signal() {
+        let killed = aggregate_output(
+            output_with(exit_code_status(0), "a"),
+            output_with(exit_status(9), "b"),
+        );
+        assert_eq!(killed.status.signal(), Some(9));
+        assert_eq!(killed.status.code(), None);
     }
 }

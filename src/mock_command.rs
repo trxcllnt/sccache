@@ -410,6 +410,20 @@ pub fn exit_status(v: ExitStatusValue) -> ExitStatus {
     ExitStatus::from_raw(v)
 }
 
+// `ExitStatus::from_raw` takes a wait status on Unix, not an exit code: passed directly, the
+// server's fatal-error code -2 reads as "killed by signal 126" and an exit code of 1 as signal 1.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn exit_code_status(code: i32) -> std::process::ExitStatus {
+    exit_status((code & 0xff) << 8)
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn exit_code_status(code: i32) -> std::process::ExitStatus {
+    exit_status(code as ExitStatusValue)
+}
+
 /// A struct that mocks `std::process::Child`.
 #[allow(dead_code)]
 pub struct MockChild {
@@ -866,28 +880,14 @@ impl From<ExitStatus> for ProcessStatus {
         let signal = status.signal();
 
         if let Some(code) = status.code() {
-            let desc = signal
-                // Use ExitStatus's fmt::Display implementation if signal is Some()
-                .map(|_| format!("{status}"))
-                .unwrap_or_default();
             ProcessStatus::Exit {
                 flag: code as i64,
-                desc: if desc.is_empty() {
-                    // Otherwise, just print the exit code
-                    format!("exit: (code {code})")
-                } else {
-                    desc
-                },
+                desc: format!("exited with {status}"),
             }
         } else if let Some(signal) = signal {
-            let desc = format!("{status}");
             ProcessStatus::Term {
                 flag: signal as i64,
-                desc: if desc.is_empty() {
-                    format!("killed: (signal {signal})")
-                } else {
-                    desc
-                },
+                desc: format!("terminated by {status}"),
             }
         } else {
             let desc = format!("{status}");
