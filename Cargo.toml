@@ -102,7 +102,7 @@ hyper-util = { version = "0.1.21", optional = true, features = [
   "http1",
   "http2",
   "tokio",
-  "server",
+  "server-auto",
 ] }
 is_executable = { version = "1.0.4" }
 itertools = "0.14"

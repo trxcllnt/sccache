@@ -725,6 +725,7 @@ mod test {
                         interval: 10,
                         timeout: 1200,
                     },
+                    ..Default::default()
                 },
                 #[cfg(any_dist)]
                 url: HTTPUrl::from_str("http://sccache.my-company.com").ok(),
@@ -1220,6 +1221,7 @@ mod test {
                         timeout: 100,
                         interval: 100,
                     },
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -1319,6 +1321,7 @@ mod test {
                         timeout: 100,
                         interval: 100,
                     },
+                    ..Default::default()
                 },
                 ..Default::default()
             },

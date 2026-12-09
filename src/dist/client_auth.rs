@@ -696,8 +696,7 @@ mod test {
         assert_eq!(flow.join().unwrap().unwrap(), "tok");
     }
 
-    // Answers one token request over h2c, which is what `new_reqwest_client` speaks, and
-    // hands back the request body.
+    // Answers one token request and hands back the request body.
     fn token_server() -> (String, mpsc::Receiver<serde_json::Value>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -705,7 +704,7 @@ mod test {
         let (body_tx, body_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let runtime = new_client_runtime().unwrap();
-            runtime.block_on(async move {
+            crate::util::block_on(&runtime, async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let (tcp, _) = listener.accept().await.unwrap();
                 let service = hyper::service::service_fn(
@@ -715,13 +714,15 @@ mod test {
                             let body = http_body_util::BodyExt::collect(req.into_body())
                                 .await?
                                 .to_bytes();
-                            body_tx.send(serde_json::from_slice(&body).unwrap()).unwrap();
+                            body_tx
+                                .send(serde_json::from_slice(&body).unwrap())
+                                .unwrap();
                             let token = r#"{"access_token":"tok","token_type":"Bearer","expires_in":604800}"#;
                             Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(token))))
                         }
                     },
                 );
-                let _ = hyper::server::conn::http2::Builder::new(
+                let _ = hyper_util::server::conn::auto::Builder::new(
                     hyper_util::rt::TokioExecutor::new(),
                 )
                 .serve_connection(hyper_util::rt::TokioIo::new(tcp), service)

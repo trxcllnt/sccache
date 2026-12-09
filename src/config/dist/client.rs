@@ -165,6 +165,8 @@ pub struct Networking {
     pub connection_pool: bool,
     pub max_connections: u32,
     pub keepalive: Keepalive,
+    #[serde(deserialize_with = "deserialize_bool")]
+    pub http2: bool,
 }
 
 impl Default for Networking {
@@ -181,6 +183,7 @@ impl Default for Networking {
             // Default to using 8 separate reqwest clients to maximize HTTP/2 throughput
             max_connections: 8,
             keepalive: Default::default(),
+            http2: true,
         }
     }
 }

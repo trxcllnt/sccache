@@ -1860,10 +1860,7 @@ where
             env!("CARGO_PKG_NAME"),
             env!("CARGO_PKG_VERSION")
         ))
-        // HTTP/2
-        .http2_adaptive_window(true)
-        // Prefer HTTP/2
-        .http2_prior_knowledge();
+        .http2_adaptive_window(true);
 
     // Query the native store; fallback if it's completely empty
     let builder = if rustls_native_certs::load_native_certs().certs.is_empty() {
@@ -1890,6 +1887,14 @@ where
             .tcp_keepalive(keepalive.then_some(keepalive_timeout))
             .tcp_keepalive_interval(keepalive.then_some(keepalive_interval))
             .http2_keep_alive_interval(keepalive.then_some(keepalive_interval));
+
+        // HTTP/2
+        let builder = if config.http2 {
+            // Force HTTP/2
+            builder.http2_prior_knowledge()
+        } else {
+            builder
+        };
 
         #[cfg(target_os = "linux")]
         let builder = builder.tcp_user_timeout(keepalive.then_some(keepalive_timeout));
