@@ -1898,17 +1898,10 @@ where
                         })
                         .or_else(|err| {
                             stats.fatal_errors.increment(&kind, &lang);
-                            use std::fmt::Write;
                             error!("[{out_pretty}] fatal error: {err:?}");
-                            let mut stderr = "sccache: encountered fatal error\n".to_string();
-                            let _ = writeln!(stderr, "sccache: error: {err}");
-                            for err in err.chain() {
-                                error!("[{out_pretty}] {err:?}");
-                                let _ = writeln!(stderr, "sccache: caused by: {err}");
-                            }
                             Ok::<ProcessOutput, Error>(
                                 //TODO: figure out a better way to communicate this?
-                                ProcessOutput::new(-1, vec![], stderr.into_bytes())
+                                ProcessOutput::new(-1, vec![], fatal_error_message(&err).into_bytes())
                             )
                         })?;
 
@@ -2981,6 +2974,17 @@ fn waits_until_zero() {
     assert_eq!(wait.now_or_never(), Some(()));
 }
 
+fn fatal_error_message(err: &anyhow::Error) -> String {
+    use std::fmt::Write;
+
+    let mut message = "sccache: encountered fatal error\n".to_string();
+    let _ = writeln!(message, "sccache: error: {}", err);
+    for e in err.chain().skip(1) {
+        let _ = writeln!(message, "sccache: caused by: {}", e);
+    }
+    message
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3439,5 +3443,16 @@ mod tests {
             "stderr delivered with CompileFinished"
         );
         assert_eq!(0, service.creator.lock().unwrap().children.len());
+    }
+
+    #[test]
+    fn test_fatal_error_message_does_not_repeat_the_error() {
+        let err = anyhow::anyhow!("inner").context("outer");
+        assert_eq!(
+            fatal_error_message(&err),
+            "sccache: encountered fatal error\n\
+             sccache: error: outer\n\
+             sccache: caused by: inner\n"
+        );
     }
 }
