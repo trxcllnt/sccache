@@ -3824,7 +3824,7 @@ mod test {
     fn compile_finished(retcode: Option<i32>, signal: Option<i32>) -> ProcessOutput {
         ProcessOutput {
             status: signal
-                .map(exit_status)
+                .map(|signal| exit_status(signal as ExitStatusValue))
                 .unwrap_or_else(|| exit_status_from_code(retcode.unwrap_or(0)))
                 .into(),
             stdout: b"out".to_vec(),
