@@ -126,7 +126,10 @@ pub fn find_compilers() -> Vec<Compiler> {
     vec![Compiler {
         name: "cl",
         exe: tool.path().into(),
-        env_vars: tool.env().to_vec(),
+        env_vars: tool
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
     }]
 }
 
