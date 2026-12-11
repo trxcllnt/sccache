@@ -236,7 +236,7 @@ cfg_aliases = "0.2.2"
 
 [dev-dependencies]
 assert_cmd = "2.0.13"
-cc = "1.0"
+cc = "1.14"
 chrono = "0.4.42"
 filetime = "0.2"
 pastey = "0.2"
