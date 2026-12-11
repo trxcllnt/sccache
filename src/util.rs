@@ -1895,6 +1895,7 @@ pub fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()
 /// process-wide crypto provider is installed. Install ring, as sccache-dist
 /// does; a provider that is already installed is kept.
 pub fn install_crypto_provider() {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

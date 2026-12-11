@@ -43,6 +43,7 @@ fn main() {
 fn main() {
     dist::init_logging();
 
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .unwrap();
