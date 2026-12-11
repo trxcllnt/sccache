@@ -42,7 +42,7 @@ use crate::{
     mock_command::{CommandCreatorSync, RunCommand},
     util::{
         Digest, HashToDigest, OsStrExt, bytes_to_str, fmt_duration_as_secs, hash_all,
-        hash_all_archives, run_input_output,
+        hash_all_archives, run_input_output, strip_basedirs_from_arg,
     },
 };
 use async_trait::async_trait;
@@ -52,7 +52,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     env::consts::DLL_EXTENSION,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fmt,
     future::Future,
     hash::Hash,
@@ -1694,13 +1694,27 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> CompilerArguments<Pars
     })
 }
 
-fn rust_dist_toolchain_weak_key(base: &Digest, sysroot: &Path) -> String {
-    let mut weak = base.clone();
+fn rust_dist_toolchain_weak_key(mut weak: Digest, sysroot: &Path) -> String {
     // Distributed Rust toolchain archives preserve the sysroot's absolute layout.
     // The weak map must therefore distinguish identical toolchain contents installed
     // at different paths even though ordinary compile cache keys can remain portable.
     sysroot.hash(&mut HashToDigest { digest: &mut weak });
     weak.finish()
+}
+
+/// `value` with the basedirs stripped from where a pathname can start, see
+/// [`strip_basedirs_from_arg`]. A value that is not valid UTF-8 is kept as is.
+///
+/// A stripped value starts with a NUL, which no environment variable, argument
+/// or path can contain, so it never hashes like an unstripped one: a value equal
+/// to a basedir is not keyed like an unset `option_env!`.
+fn strip_basedirs_os<'a>(value: &'a OsStr, basedirs: &[Vec<u8>]) -> Cow<'a, OsStr> {
+    match strip_basedirs_from_arg(value.as_encoded_bytes(), basedirs) {
+        Cow::Owned(stripped) => String::from_utf8(stripped).map_or(Cow::Borrowed(value), |s| {
+            Cow::Owned(format!("\0{s}").into())
+        }),
+        Cow::Borrowed(_) => Cow::Borrowed(value),
+    }
 }
 
 #[allow(clippy::suspicious_else_formatting)] // False positive
@@ -1730,6 +1744,7 @@ where
     )> {
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
         let hash_start = time::Instant::now();
+        let basedirs = service.storage.basedirs();
         let mut preprocess_duration = time::Duration::default();
 
         // TODO: this doesn't produce correct arguments if they should be concatenated - should use iter_os_strings
@@ -1812,7 +1827,7 @@ where
         for d in &self.compiler_shlibs_digests {
             m.update(d.as_bytes());
         }
-        let weak_toolchain_key = rust_dist_toolchain_weak_key(&m, &self.sysroot);
+        let weak_toolchain_key = rust_dist_toolchain_weak_key(m.clone(), &self.sysroot);
         // A rustc toolchain may have identical shared libraries across machines, but be installed
         // in separate places. That means the toolchain archive will not contain the correct path
         // to invoke rustc! Add the executable path to the weak key to try and prevent this.
@@ -1829,6 +1844,12 @@ where
             // In this mode, the cache key doesn't matter, so return empty string
             String::new()
         } else {
+            trace!(
+                "[{}]: hashing {} sources",
+                self.parsed_args.crate_name,
+                source_files.len()
+            );
+
             // Find all the source files and hash them
             let source_hashes = hash_all(&source_files);
 
@@ -1901,7 +1922,10 @@ where
                 sortables.sort();
                 rest.into_iter()
                     .chain(sortables)
-                    .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
+                    .flat_map(|(arg, val)| {
+                        iter::once(Cow::Borrowed(arg.as_os_str()))
+                            .chain(val.as_deref().map(|val| strip_basedirs_os(val, basedirs)))
+                    })
                     .fold(OsString::new(), |mut a, b| {
                         a.push(b);
                         a
@@ -1927,7 +1951,7 @@ where
             for (var, val) in env_deps.iter() {
                 var.hash(&mut HashToDigest { digest: &mut m });
                 m.update(b"=");
-                val.hash(&mut HashToDigest { digest: &mut m });
+                strip_basedirs_os(val, basedirs).hash(&mut HashToDigest { digest: &mut m });
             }
             let mut env_vars: Vec<_> = env_vars
                 .iter()
@@ -1958,10 +1982,12 @@ where
 
                 var.hash(&mut HashToDigest { digest: &mut m });
                 m.update(b"=");
-                val.hash(&mut HashToDigest { digest: &mut m });
+                strip_basedirs_os(val, basedirs).hash(&mut HashToDigest { digest: &mut m });
             }
             // 9. The cwd of the compile. This will wind up in the rlib.
-            cwd.hash(&mut HashToDigest { digest: &mut m });
+            Path::new(&strip_basedirs_os(cwd.as_os_str(), basedirs))
+                .hash(&mut HashToDigest { digest: &mut m });
+
             // 10. The version of the compiler.
             self.version.hash(&mut HashToDigest { digest: &mut m });
 
@@ -3107,9 +3133,9 @@ mod test {
         let mut base = Digest::new();
         base.update(b"same-toolchain-contents");
 
-        let first = rust_dist_toolchain_weak_key(&base, Path::new("toolchains/first"));
-        let repeated = rust_dist_toolchain_weak_key(&base, Path::new("toolchains/first"));
-        let second = rust_dist_toolchain_weak_key(&base, Path::new("toolchains/second"));
+        let first = rust_dist_toolchain_weak_key(base.clone(), Path::new("toolchains/first"));
+        let repeated = rust_dist_toolchain_weak_key(base.clone(), Path::new("toolchains/first"));
+        let second = rust_dist_toolchain_weak_key(base.clone(), Path::new("toolchains/second"));
 
         assert_eq!(first, repeated);
         assert_ne!(first, second);
@@ -3989,7 +4015,24 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         );
     }
 
+    /// What rustc writes for an env-dep value.
+    fn escape_dep_env(val: &OsStr) -> String {
+        val.to_str()
+            .unwrap()
+            .replace('\\', r"\\")
+            .replace('\n', r"\n")
+            .replace('\r', r"\r")
+    }
+
     fn mock_dep_info(creator: &Arc<Mutex<MockCommandCreator>>, dep_srcs: &[&str]) {
+        mock_dep_info_with_env(creator, dep_srcs, &[]);
+    }
+
+    fn mock_dep_info_with_env(
+        creator: &Arc<Mutex<MockCommandCreator>>,
+        dep_srcs: &[&str],
+        env_deps: &[(&str, OsString)],
+    ) {
         // Mock the `rustc --emit=dep-info` process by writing
         // a dep-info file.
         let mut sorted_deps = dep_srcs
@@ -3997,6 +4040,10 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             .map(|s| (*s).to_string())
             .collect::<Vec<String>>();
         sorted_deps.sort();
+        let env_deps = env_deps
+            .iter()
+            .map(|(var, val)| format!("# env-dep:{var}={}", escape_dep_env(val)))
+            .collect::<Vec<String>>();
         next_command_calls(creator, move |args| {
             let mut dep_info_path = None;
             let mut it = args.iter();
@@ -4011,6 +4058,9 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             writeln!(f, "blah: {}", sorted_deps.iter().join(" "))?;
             for d in sorted_deps.iter() {
                 writeln!(f, "{d}:")?;
+            }
+            for e in env_deps.iter() {
+                writeln!(f, "{}", e)?;
             }
             Ok(MockChild::new(exit_status(0), "", ""))
         });
@@ -4260,7 +4310,32 @@ foo.rs:
     where
         F: Fn(&Path) -> Result<()>,
     {
-        let oargs = args.iter().map(OsString::from).collect::<Vec<OsString>>();
+        hash_key_with(
+            f,
+            args,
+            env_vars,
+            &[],
+            pre_func,
+            MockStorage::new(None, true),
+        )
+    }
+
+    fn hash_key_with<A, F>(
+        f: &TestFixture,
+        args: &[A],
+        env_vars: &[(OsString, OsString)],
+        env_deps: &[(&str, OsString)],
+        pre_func: F,
+        storage: MockStorage,
+    ) -> String
+    where
+        A: AsRef<OsStr>,
+        F: Fn(&Path) -> Result<()>,
+    {
+        let oargs = args
+            .iter()
+            .map(|a| a.as_ref().to_owned())
+            .collect::<Vec<OsString>>();
         let parsed_args = match parse_arguments(&oargs, f.tempdir.path()) {
             CompilerArguments::Ok(parsed_args) => parsed_args,
             o => panic!("Got unexpected parse result: {o:?}"),
@@ -4294,10 +4369,9 @@ foo.rs:
         let creator = new_creator();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
-        let storage = Arc::new(MockStorage::new(None, true));
-        let service = SccacheService::mock_with_storage(storage, pool.clone());
+        let service = SccacheService::mock_with_storage(Arc::new(storage), pool.clone());
 
-        mock_dep_info(&creator, &["foo.rs"]);
+        mock_dep_info_with_env(&creator, &["foo.rs"], env_deps);
         mock_file_names(&creator, &["foo.rlib"]);
         let res = hasher
             .generate_hash_key(GenerateHashKeyArgs {
@@ -4319,6 +4393,92 @@ foo.rs:
     #[allow(clippy::unnecessary_unwrap)]
     fn nothing(_path: &Path) -> Result<()> {
         Ok(())
+    }
+
+    /// `root` the way `Config` normalizes a basedir.
+    fn basedir(root: &Path) -> Vec<u8> {
+        let mut b = root.to_str().unwrap().as_bytes().to_vec();
+        b.push(b'/');
+        if cfg!(windows) {
+            crate::util::normalize_win_path(&b)
+        } else {
+            b
+        }
+    }
+
+    /// The same crate in two checkouts, keyed alike once both roots are basedirs.
+    #[test]
+    fn test_equal_hashes_basedirs() {
+        // The root shows up in the cwd, an argument, a `CARGO_*` variable
+        // and an env-dep (`include!(concat!(env!("OUT_DIR"), ...))`).
+        fn key(f: &TestFixture, outside: &str, basedirs: Vec<Vec<u8>>) -> String {
+            let root = f.tempdir.path();
+            hash_key_with(
+                f,
+                &[
+                    OsString::from("--emit"),
+                    "link".into(),
+                    "foo.rs".into(),
+                    "--out-dir".into(),
+                    "out".into(),
+                    "--crate-name".into(),
+                    "foo".into(),
+                    "--crate-type".into(),
+                    "lib".into(),
+                    "-C".into(),
+                    format!("linker={}", root.join("link").display()).into(),
+                ],
+                &[
+                    ("CARGO_MANIFEST_DIR".into(), root.into()),
+                    ("CARGO_OUTSIDE".into(), outside.into()),
+                ],
+                &[("OUT_DIR", root.join("target").join("out").into())],
+                nothing,
+                MockStorage::new(None, false).with_basedirs(basedirs),
+            )
+        }
+
+        drop(env_logger::try_init());
+
+        let a = TestFixture::new();
+        let b = TestFixture::new();
+        let both = vec![basedir(a.tempdir.path()), basedir(b.tempdir.path())];
+        assert_eq!(key(&a, "x", both.clone()), key(&b, "x", both.clone()));
+        assert_ne!(key(&a, "x", vec![]), key(&b, "x", vec![]));
+        // A difference outside the basedirs still counts.
+        assert_ne!(key(&a, "x", both.clone()), key(&b, "y", both));
+        // A basedir nothing lives under leaves the key as it was.
+        let elsewhere = basedir(&std::env::temp_dir().join("sccache-elsewhere"));
+        assert_eq!(key(&a, "x", vec![]), key(&a, "x", vec![elsewhere]));
+    }
+
+    /// An env-dep equal to a basedir is keyed apart from an unset one, which rustc
+    /// writes as `# env-dep:Y` for an `option_env!("Y")`.
+    #[test]
+    fn test_hash_env_dep_equal_to_basedir_is_not_unset() {
+        let f = TestFixture::new();
+        let root = f.tempdir.path().to_owned();
+        let key = |val: OsString| {
+            hash_key_with(
+                &f,
+                &[
+                    "--emit",
+                    "link",
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                ],
+                &[],
+                &[("Y", val)],
+                nothing,
+                MockStorage::new(None, false).with_basedirs(vec![basedir(&root)]),
+            )
+        };
+        assert_ne!(key("".into()), key(root.clone().into()));
     }
 
     #[test]

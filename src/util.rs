@@ -425,6 +425,11 @@ impl Digest {
     }
 
     pub fn update(&mut self, bytes: &[u8]) {
+        // if let Ok(s) = str::from_utf8(bytes) {
+        //     trace!("[Digest::update]: '{s}'");
+        // } else {
+        //     trace!("[Digest::update]: {bytes:?}");
+        // }
         self.inner.update(bytes);
     }
 
@@ -645,19 +650,22 @@ pub async fn hash_all<T>(files: &[T]) -> Result<Vec<String>>
 where
     T: AsRef<Path> + Sync,
 {
+    if files.is_empty() {
+        return Ok(Vec::with_capacity(0));
+    }
     let start = time::Instant::now();
     let hashes =
         try_join_all(files.iter().map(|path| async move {
             Digest::from_file(path).await.map(|digest| digest.finish())
         }))
         .await?;
-    if !hashes.is_empty() {
-        trace!(
-            "Hashed {} files in {}",
-            files.len(),
-            fmt_duration_as_secs(&start.elapsed())
-        );
-    }
+
+    trace!(
+        "[hash_all]: Hashed {} files in {}",
+        files.len(),
+        fmt_duration_as_secs(&start.elapsed())
+    );
+
     Ok(hashes)
 }
 
@@ -684,8 +692,11 @@ pub async fn hash_all_archives(
     files: &[PathBuf],
     pool: &tokio::runtime::Handle,
 ) -> Result<Vec<String>> {
+    if files.is_empty() {
+        return Ok(Vec::with_capacity(0));
+    }
+
     let start = time::Instant::now();
-    let count = files.len();
     let iter = files.iter().map(|path| {
         let path = path.clone();
         spawn_blocking_on(pool, move || -> Result<String> {
@@ -718,10 +729,11 @@ pub async fn hash_all_archives(
     }
 
     trace!(
-        "Hashed {} files in {}",
-        count,
+        "[hash_all_archives]: Hashed {} files in {}",
+        files.len(),
         fmt_duration_as_secs(&start.elapsed())
     );
+
     Ok(hashes.into_iter().map(|res| res.unwrap()).collect())
 }
 
