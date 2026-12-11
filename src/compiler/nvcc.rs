@@ -1405,8 +1405,7 @@ fn create_nvcc_commands_graph(
                     // (ptxas | tileiras) ... <input>
                     // (ptxas | tileiras) ... <input> -o <output>
                     Some(parse_args_simple(args.iter().map(Into::into), dir))
-                        // Ignore ptxas invocations without an output or input
-                        .filter(|parsed_args| parsed_args.outputs.contains_key("obj"))
+                        // Ignore ptxas invocations without an input
                         .filter(|parsed_args| !parsed_args.input.as_os_str().is_empty())
                         .and_then(|parsed_args| {
                             // Search for the prior corresponding cicc call
@@ -1428,7 +1427,14 @@ fn create_nvcc_commands_graph(
                         })
                         .map(|(parsed_args, group)| {
                             (
-                                NvccSubcommandKind::Compile,
+                                // For a virtual-only gencode (e.g. -gencode arch=compute_120,
+                                // code=compute_120) nvcc runs ptxas with no -o just to verify the
+                                // PTX. There is no artifact to cache, so run it directly.
+                                if parsed_args.outputs.contains_key("obj") {
+                                    NvccSubcommandKind::Compile
+                                } else {
+                                    NvccSubcommandKind::Other
+                                },
                                 group,
                                 parsed_args,
                                 env_vars.clone(),
