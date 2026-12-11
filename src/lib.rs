@@ -47,6 +47,10 @@ pub mod server;
 #[macro_use]
 pub mod util;
 
+// For benches/sccache_bench.rs.
+#[doc(hidden)]
+pub use compiler::{Dependencies, SourceFileCache, SourceFileDeps, SourceFileMeta};
+
 use std::env;
 
 /// VERSION is the pkg version of sccache.

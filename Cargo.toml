@@ -382,6 +382,12 @@ name = "sccache_bench"
 required-features = ["bench"]
 test = false
 
+[[bench]]
+harness = false
+name = "dependencies_cache_bench"
+required-features = ["bench"]
+test = false
+
 [lints]
 workspace = true
 

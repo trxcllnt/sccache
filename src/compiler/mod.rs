@@ -39,4 +39,6 @@ pub use crate::compiler::c::CCompilerKind;
 pub use crate::compiler::compiler::*;
 pub(crate) use crate::compiler::rust::NO_CRATE_TYPE_PASSED;
 pub use crate::compiler::rust::is_rmeta_artifact_notification;
-pub use crate::compiler::util::{HiddenIncludesFinder, SourceFileCache, SourceFileDeps};
+pub use crate::compiler::util::{
+    Dependencies, HiddenIncludesFinder, SourceFileCache, SourceFileDeps, SourceFileMeta,
+};
