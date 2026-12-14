@@ -945,23 +945,10 @@ where
                 )
                 .with_input_files(&hash_files[..])
                 .with_input_files(&self.parsed_args.extra_hash_files[..])
-                .with_input_name(match self.parsed_args.language {
-                    // The inputs of nvcc's device-code steps are its own temporaries, named
-                    // after the source, and identical device code from different sources
-                    // is meant to be shared.
-                    Language::CudaFE | Language::Ptx | Language::Cubin => None,
-                    // Hash the input path for CUDA compilations because nvcc's
-                    // .module_id is different for files in different directories, even
-                    // if their contents and dependencies are identical
-                    Language::Cuda => Some(self.parsed_args.input.as_os_str()),
-                    // The compiler writes the source's file name into the object (the
-                    // STT_FILE symbol on ELF), and -P leaves it out of the preprocessed
-                    // output, so two sources that preprocess the same would share an
-                    // object naming only one of them. The directory is left out: the
-                    // symbol does not record it, and keeping it would cost cache hits
-                    // across checkouts.
-                    _ => self.parsed_args.input.file_name(),
-                })
+                .with_input_name(hashed_input_file_name(
+                    self.parsed_args.language,
+                    self.parsed_args.input.as_path(),
+                ))
                 .with_plusplus(self.compiler.plusplus())
                 .with_version(CACHE_VERSION)
                 .compute()
@@ -2417,6 +2404,31 @@ impl pkg::ToolchainPackager for CToolchainPackager {
     }
 }
 
+/// The file name of `input` to put in the hash key, if any.
+///
+/// The inputs of nvcc's device-code steps are its own temporaries, named after
+/// the source, and identical device code from different sources is meant to be
+/// shared.
+fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
+    match language {
+        // The inputs of nvcc's device-code steps are its own temporaries, named
+        // after the source, and identical device code from different sources
+        // is meant to be shared.
+        Language::CudaFE | Language::Ptx | Language::Cubin => None,
+        // Hash the input path for CUDA compilations because nvcc's
+        // .module_id is different for files in different directories, even
+        // if their contents and dependencies are identical
+        Language::Cuda => Some(input.as_os_str()),
+        // The compiler writes the source's file name into the object (the
+        // STT_FILE symbol on ELF), and -P leaves it out of the preprocessed
+        // output, so two sources that preprocess the same would share an
+        // object naming only one of them. The directory is left out: the
+        // symbol does not record it, and keeping it would cost cache hits
+        // across checkouts.
+        _ => input.file_name(),
+    }
+}
+
 /// The cache is versioned by the inputs to `HashKeyParams`.
 pub const CACHE_VERSION: &[u8] = b"14";
 
@@ -2868,6 +2880,50 @@ mod test {
         assert_neq!(hash_for("alpha.c"), hash_for("beta.c"));
         assert_eq!(hash_for("alpha.c"), hash_for("src/alpha.c"));
         assert_eq!(hash_for("/a/alpha.c"), hash_for("/b/alpha.c"));
+    }
+
+    #[test]
+    fn test_device_code_input_file_name_ignored() {
+        let hash_for = |language: Language, input: &str| {
+            let args = ParsedArguments {
+                common_args: ovec!["a", "b"],
+                arch_args: ovec!["c"],
+                language,
+                ..Default::default()
+            };
+            let f = TestFixture::new();
+            let p = f.tempdir.path().join(input);
+            std::fs::write(&p, "device code").unwrap();
+            HashKeyParams::new(&args)
+                .with_input_name(hashed_input_file_name(language, p.as_path()))
+                .with_input_files(std::slice::from_ref(&p))
+                .compute()
+                .wait()
+                .unwrap()
+        };
+        // nvcc names the inputs of its device-code steps after the source, so
+        // two sources with the same device code must still share these entries.
+        assert_eq!(
+            hash_for(Language::CudaFE, "alpha.cpp1.ii"),
+            hash_for(Language::CudaFE, "beta.cpp1.ii")
+        );
+        assert_eq!(
+            hash_for(Language::Ptx, "alpha.cpp1.ii"),
+            hash_for(Language::Ptx, "beta.cpp1.ii")
+        );
+        assert_eq!(
+            hash_for(Language::Cubin, "alpha.ptx"),
+            hash_for(Language::Cubin, "beta.ptx")
+        );
+        // Everything else keeps the file name in the key.
+        assert_neq!(
+            hash_for(Language::C, "alpha.c"),
+            hash_for(Language::C, "beta.c")
+        );
+        assert_neq!(
+            hash_for(Language::Cuda, "alpha.cu"),
+            hash_for(Language::Cuda, "beta.cu")
+        );
     }
 
     #[test]
