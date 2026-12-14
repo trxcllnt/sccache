@@ -37,7 +37,7 @@ impl<K> Meter<K, u64> for FileSize {
 }
 
 /// Normalize key `abcdef` into `a/b/abcdef`
-fn normalize_key<K: AsRef<OsStr>>(key: K) -> PathBuf {
+pub(crate) fn normalize_key<K: AsRef<OsStr>>(key: K) -> PathBuf {
     // TODO: Do we care if &OsStr key has non-UTF8 characters?
     let str = key.as_ref().to_string_lossy();
     let mut chars = str.chars();
@@ -175,8 +175,9 @@ impl From<anyhow::Error> for Error {
 /// A convenience `Result` type
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+#[derive(Debug)]
 enum AddFile<'a> {
-    AbsPath(PathBuf),
+    AbsPath(&'a Path),
     RelPath(&'a Path),
 }
 
@@ -290,7 +291,7 @@ impl LruDiskCache {
                     error!("LruDiskCache: Error removing entry {path:?}:\n{e:?}");
                 });
             } else {
-                self.add_file(AddFile::AbsPath(path.clone()), size)
+                self.add_file(AddFile::AbsPath(&path), size)
                     .unwrap_or_else(|e| {
                         error!("LruDiskCache: Error adding entry {path:?}:\n{e:?}");
                     });
@@ -354,11 +355,11 @@ impl LruDiskCache {
     /// Add the file at `path` of size `size` to the cache.
     fn add_file(&mut self, addfile_path: AddFile<'_>, size: u64) -> Result<()> {
         let rel_path = match addfile_path {
-            AddFile::AbsPath(ref p) => p.strip_prefix(&self.root).expect("Bad path?").as_os_str(),
+            AddFile::AbsPath(p) => p.strip_prefix(&self.root).expect("Bad path?").as_os_str(),
             AddFile::RelPath(p) => p.as_os_str(),
         };
         self.make_space(size)?;
-        self.lru.insert(rel_path.to_owned(), size);
+        self.lru.insert(rel_path.into(), size);
         Ok(())
     }
 
@@ -400,38 +401,6 @@ impl LruDiskCache {
             .map(|i| self.pending.remove(i))
             .unwrap();
         self.pending_size -= size;
-    }
-
-    /// Add an entry by calling `with_fn` with the path for `key`.
-    pub async fn insert_with<K, F, Fut>(
-        &mut self,
-        key: K,
-        size: u64,
-        with_fn: F,
-    ) -> Result<(PathBuf, u64)>
-    where
-        K: AsRef<OsStr>,
-        F: FnOnce(&Path) -> Fut,
-        Fut: std::future::Future<Output = io::Result<u64>>,
-    {
-        self.make_space_async(size).await?;
-        let rel_path = self.key_to_rel_path(key);
-        let abs_path = self.rel_to_abs_path(&rel_path);
-        match with_fn(&abs_path).await {
-            Ok(_) => {
-                self.lru.insert(rel_path.into_os_string(), size);
-                Ok((abs_path, size))
-            }
-            Err(err) => {
-                error!("LruDiskCache: Failed to insert entry {rel_path:?}:\n{err:?}");
-                remove_entry_from_disk_async(&abs_path).await.unwrap_or_else(|e| {
-                    error!(
-                        "LruDiskCache: Error removing entry for failed insertion {abs_path:?}:\n{e:?}"
-                    );
-                });
-                Err(Error::Io(err))
-            }
-        }
     }
 
     /// Add a file with `bytes` as its contents to the cache at path `key`.
@@ -604,12 +573,23 @@ impl LruDiskCache {
             .map(|f| Box::new(std::io::BufReader::new(f)) as Box<dyn BufReadSeek>)
     }
 
+    /// Like `get`, but leaves the file's times unchanged and only updates the in-memory LRU
+    /// order. For readers that may not be allowed to write the cache directory, such as a
+    /// cache on a read-only mount.
+    /// Entries created by `LruDiskCache::prepare_add` but not yet committed return
+    /// `Err(Error::FileNotInCache)`.
+    pub fn get_file_untouched<K: AsRef<OsStr>>(&mut self, key: K) -> Result<File> {
+        Ok(File::open(
+            self.get_abs_path(key).ok_or(Error::FileNotInCache)?,
+        )?)
+    }
+
     /// Return the absolute path for `key` if it is present in the cache, without opening the
     /// file. Updates the LRU eviction order. Returns `None` if the key is absent.
     pub fn get_abs_path<K: AsRef<OsStr>>(&mut self, key: K) -> Option<PathBuf> {
-        let key = key.as_ref();
-        let path = self.key_to_abs_path(key);
-        self.lru.get(key).map(|_| path)
+        let rel_path = self.key_to_rel_path(key);
+        let abs_path = self.rel_to_abs_path(&rel_path);
+        self.lru.get(rel_path.as_os_str()).map(|_| abs_path)
     }
 
     /// Remove the given key from the cache.

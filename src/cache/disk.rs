@@ -16,7 +16,7 @@ use super::lazy_disk_cache::LazyDiskCache;
 use crate::{
     cache::{Cache, GetPathResult, Storage},
     config::{self, CacheMode},
-    lru_disk_cache::Error as LruError,
+    lru_disk_cache::{Error as LruError, LruDiskCache, Result as LruResult},
 };
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
@@ -30,6 +30,20 @@ use std::{
 };
 
 use crate::errors::*;
+
+/// Open the entry at `key`. A hit normally refreshes the entry's file times to keep the LRU
+/// order on disk. A read-only cache may be on a read-only mount, or hold entries the reader
+/// can read but not write, so that update would fail and turn every hit into a read error.
+fn open_file<K: AsRef<OsStr>>(
+    cache: &mut LruDiskCache,
+    key: K,
+    rw_mode: CacheMode,
+) -> LruResult<fs_err::File> {
+    match rw_mode {
+        CacheMode::ReadOnly => cache.get_file_untouched(key),
+        CacheMode::ReadWrite => cache.get_file(key),
+    }
+}
 
 /// A cache that stores entries at local disk paths.
 pub struct DiskCache {
@@ -58,15 +72,13 @@ impl DiskCache {
     }
 
     async fn file(&self, key: &str) -> Result<fs_err::File> {
-        match self.lru.lock().await.get_or_init()?.get_file(key) {
-            Ok(reader) => Ok(reader),
+        match open_file(self.lru.lock().await.get_or_init()?, key, self.rw_mode) {
+            Ok(file) => Ok(file),
             Err(LruError::Io(err)) => Err(err.into()),
             Err(err) => Err(err.into()),
         }
     }
-}
 
-impl DiskCache {
     pub async fn entry(&self, key: &str) -> Result<(PathBuf, u64)> {
         self.lru.lock().await.get_or_init().and_then(|lru| {
             let path = lru.key_to_abs_path(key);
@@ -258,6 +270,7 @@ impl From<&config::cache::Disk> for Arc<dyn Storage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lru_disk_cache::normalize_key;
 
     #[test]
     fn test_disk_cache_type_name() {
@@ -265,5 +278,48 @@ mod tests {
         let disk = DiskCache::new(tempdir.path(), 1024 * 1024, CacheMode::ReadWrite, vec![]);
 
         assert_eq!(disk.cache_type_name(), "disk");
+    }
+
+    const KEY: &str = "0123456789abcdef";
+
+    fn read_only_fixture() -> (tempfile::TempDir, tokio::runtime::Runtime) {
+        let tempdir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        (tempdir, runtime)
+    }
+
+    fn disk_cache(root: &Path, rw_mode: CacheMode) -> DiskCache {
+        DiskCache::new(root, 1024 * 1024, rw_mode, vec![])
+    }
+
+    /// Backdate `entry`'s times, so that any refresh by a read is visible.
+    fn backdate(entry: &Path) -> filetime::FileTime {
+        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        filetime::set_file_times(entry, old, old).unwrap();
+        old
+    }
+
+    fn mtime(entry: &Path) -> filetime::FileTime {
+        filetime::FileTime::from_last_modification_time(&std::fs::metadata(entry).unwrap())
+    }
+
+    #[test]
+    fn test_read_only_get_leaves_entry_untouched() {
+        let (tempdir, runtime) = read_only_fixture();
+        runtime
+            .block_on(
+                disk_cache(tempdir.path(), CacheMode::ReadWrite).put(KEY, vec![1, 2, 3].into()),
+            )
+            .unwrap();
+        let entry = tempdir.path().join(normalize_key(KEY));
+        let old = backdate(&entry);
+
+        let hit = runtime
+            .block_on(disk_cache(tempdir.path(), CacheMode::ReadOnly).get(KEY))
+            .unwrap();
+        assert!(matches!(hit, Cache::Hit(_)));
+        assert_eq!(mtime(&entry), old);
     }
 }
