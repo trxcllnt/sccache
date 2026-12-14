@@ -608,7 +608,13 @@ fn test_clang_cache_whitespace_normalization(
     assert_eq!(0, stats.cache_hits.all());
     assert_eq!(1, stats.cache_misses.all());
 
+    // Reformat the same file: the file name is part of the hash.
     debug!("compile whitespace_alt");
+    fs::copy(
+        tempdir.join(INPUT_WITH_WHITESPACE_ALT),
+        tempdir.join(INPUT_WITH_WHITESPACE),
+    )
+    .unwrap();
     client
         .cmd()
         .args(compile_cmdline(

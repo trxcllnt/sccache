@@ -945,13 +945,22 @@ where
                 )
                 .with_input_files(&hash_files[..])
                 .with_input_files(&self.parsed_args.extra_hash_files[..])
-                // Hash the input path for CUDA compilations because nvcc's
-                // .module_id is different for files in different directories, even
-                // if their contents and dependencies are identical
-                .with_hashed_input_path(if matches!(self.parsed_args.language, Language::Cuda) {
-                    Some(self.parsed_args.input.as_path())
-                } else {
-                    None
+                .with_input_name(match self.parsed_args.language {
+                    // The inputs of nvcc's device-code steps are its own temporaries, named
+                    // after the source, and identical device code from different sources
+                    // is meant to be shared.
+                    Language::CudaFE | Language::Ptx | Language::Cubin => None,
+                    // Hash the input path for CUDA compilations because nvcc's
+                    // .module_id is different for files in different directories, even
+                    // if their contents and dependencies are identical
+                    Language::Cuda => Some(self.parsed_args.input.as_os_str()),
+                    // The compiler writes the source's file name into the object (the
+                    // STT_FILE symbol on ELF), and -P leaves it out of the preprocessed
+                    // output, so two sources that preprocess the same would share an
+                    // object naming only one of them. The directory is left out: the
+                    // symbol does not record it, and keeping it would cost cache hits
+                    // across checkouts.
+                    _ => self.parsed_args.input.file_name(),
                 })
                 .with_plusplus(self.compiler.plusplus())
                 .with_version(CACHE_VERSION)
@@ -1160,7 +1169,7 @@ where
             // $ b/main
             // > 42
             // ```
-            .with_hashed_input_path(parsed_args.input_absolute.as_path())
+            .with_input_name(parsed_args.input_absolute.as_os_str())
             .with_plusplus(compiler.plusplus())
             .with_version(DEPS_VERSION)
             .compute()
@@ -2472,7 +2481,7 @@ pub struct HashKeyParams<'a> {
     digests: &'a [&'a str],
     input_files: Vec<PathBuf>,
     parsed_args: &'a ParsedArguments,
-    hashed_input_path: Option<&'a Path>,
+    input_name: Option<&'a OsStr>,
     plusplus: bool,
     runtime: Option<&'a tokio::runtime::Handle>,
     version: &'a [u8],
@@ -2495,7 +2504,7 @@ impl<'a> HashKeyParams<'a> {
             digests: &[],
             input_files: vec![],
             parsed_args,
-            hashed_input_path: None,
+            input_name: None,
             plusplus: false,
             runtime: None,
             version: &[],
@@ -2539,11 +2548,8 @@ impl<'a> HashKeyParams<'a> {
     }
 
     /// Sets the optional input path to hash.
-    pub fn with_hashed_input_path<P: Into<Option<&'a Path>>>(
-        mut self,
-        hashed_input_path: P,
-    ) -> Self {
-        self.hashed_input_path = hashed_input_path.into();
+    pub fn with_input_name<P: Into<Option<&'a OsStr>>>(mut self, input_name: P) -> Self {
+        self.input_name = input_name.into();
         self
     }
 
@@ -2618,8 +2624,14 @@ impl<'a> HashKeyParams<'a> {
             }
         }
 
-        if let Some(path) = self.hashed_input_path {
-            path.hash(&mut HashToDigest { digest: &mut m });
+        // The compiler writes the source's file name into the object (the
+        // STT_FILE symbol on ELF), and -P leaves it out of the preprocessed
+        // output, so two sources that preprocess the same would share an
+        // object naming only one of them. The directory is left out: the
+        // symbol does not record it, and keeping it would cost cache hits
+        // across checkouts.
+        if let Some(name) = self.input_name {
+            name.hash(&mut HashToDigest { digest: &mut m });
         }
 
         let runtime = if let Some(runtime) = self.runtime {
@@ -2836,6 +2848,26 @@ mod test {
             .wait()
             .unwrap();
         assert_eq!(h1, h4);
+    }
+
+    #[test]
+    fn test_input_file_name_differs() {
+        let args = ParsedArguments {
+            common_args: ovec!["a", "b"],
+            arch_args: ovec!["c"],
+            language: Language::C,
+            ..Default::default()
+        };
+        let hash_for = |input: &str| {
+            HashKeyParams::new(&args)
+                .with_input_name(Path::new(input).file_name())
+                .compute()
+                .wait()
+                .unwrap()
+        };
+        assert_neq!(hash_for("alpha.c"), hash_for("beta.c"));
+        assert_eq!(hash_for("alpha.c"), hash_for("src/alpha.c"));
+        assert_eq!(hash_for("/a/alpha.c"), hash_for("/b/alpha.c"));
     }
 
     #[test]
