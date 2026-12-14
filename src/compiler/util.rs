@@ -39,6 +39,10 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct SourceFileEntry {
     pub compiled_at: chrono::DateTime<chrono::Utc>,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
     pub meta: SourceFileMeta,
     pub found_time: bool,
     pub found_date: bool,
@@ -215,6 +219,8 @@ impl SourceFileCache {
         compile_timestamp: chrono::DateTime<chrono::Utc>,
     ) -> Result<Arc<SourceFileEntry>> {
         use chrono::Datelike;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
 
         // Assumes path has been canonicalized
         let meta = match fs::symlink_metadata(path) {
@@ -227,11 +233,17 @@ impl SourceFileCache {
         let mtime = meta.modified().map(Into::into).ok();
         let ctime = meta.ctime_or_creation().ok();
         let fsize = meta.len();
+        #[cfg(unix)]
+        let dev = meta.dev();
+        #[cfg(unix)]
+        let ino = meta.ino();
 
         let entry = self.lru.lock().unwrap().get(path).and_then(|entry| {
             // If the file hasn't changed, reuse the cached entry
             let file_good =
                 entry.meta.fsize == fsize && entry.meta.ctime == ctime && entry.meta.mtime == mtime;
+            #[cfg(unix)]
+            let file_good = file_good && entry.dev == dev && entry.ino == ino;
 
             // If __TIMESTAMP__ or __DATE__ were found, compare compile time to now (or SOURCE_DATE_EPOCH)
             let time_good = if entry.found_timestamp {
@@ -272,6 +284,10 @@ impl SourceFileCache {
 
             let entry = Arc::new(SourceFileEntry {
                 compiled_at: compile_timestamp,
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
                 meta: SourceFileMeta {
                     ctime,
                     digest: analysis.digest,
