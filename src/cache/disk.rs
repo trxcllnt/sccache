@@ -282,44 +282,59 @@ mod tests {
 
     const KEY: &str = "0123456789abcdef";
 
-    fn read_only_fixture() -> (tempfile::TempDir, tokio::runtime::Runtime) {
-        let tempdir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        (tempdir, runtime)
-    }
-
     fn disk_cache(root: &Path, rw_mode: CacheMode) -> DiskCache {
         DiskCache::new(root, 1024 * 1024, rw_mode, vec![])
     }
 
-    /// Backdate `entry`'s times, so that any refresh by a read is visible.
-    fn backdate(entry: &Path) -> filetime::FileTime {
-        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
-        filetime::set_file_times(entry, old, old).unwrap();
-        old
+    /// A cache directory holding one entry under `KEY`, written by a read-write
+    /// cache and then backdated, so that any refresh of its times by a later
+    /// read is visible.
+    struct ReadOnlyFixture {
+        dir: tempfile::TempDir,
+        runtime: tokio::runtime::Runtime,
+        entry: PathBuf,
+        old: filetime::FileTime,
     }
 
-    fn mtime(entry: &Path) -> filetime::FileTime {
-        filetime::FileTime::from_last_modification_time(&std::fs::metadata(entry).unwrap())
+    fn read_only_fixture() -> ReadOnlyFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let writer = disk_cache(dir.path(), CacheMode::ReadWrite);
+        runtime
+            .block_on(writer.put(KEY, Default::default()))
+            .unwrap();
+        let entry = dir.path().join(normalize_key(KEY));
+        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        filetime::set_file_times(&entry, old, old).unwrap();
+        ReadOnlyFixture {
+            dir,
+            runtime,
+            entry,
+            old,
+        }
+    }
+
+    impl ReadOnlyFixture {
+        fn reader(&self) -> DiskCache {
+            disk_cache(self.dir.path(), CacheMode::ReadOnly)
+        }
+
+        fn assert_untouched(&self) {
+            let metadata = std::fs::metadata(&self.entry).unwrap();
+            assert_eq!(
+                filetime::FileTime::from_last_modification_time(&metadata),
+                self.old
+            );
+        }
     }
 
     #[test]
     fn test_read_only_get_leaves_entry_untouched() {
-        let (tempdir, runtime) = read_only_fixture();
-        runtime
-            .block_on(
-                disk_cache(tempdir.path(), CacheMode::ReadWrite).put(KEY, vec![1, 2, 3].into()),
-            )
-            .unwrap();
-        let entry = tempdir.path().join(normalize_key(KEY));
-        let old = backdate(&entry);
-
-        let hit = runtime
-            .block_on(disk_cache(tempdir.path(), CacheMode::ReadOnly).get(KEY))
-            .unwrap();
+        let f = read_only_fixture();
+        let hit = f.runtime.block_on(f.reader().get(KEY)).unwrap();
         assert!(matches!(hit, Cache::Hit(_)));
-        assert_eq!(mtime(&entry), old);
+        f.assert_untouched();
     }
 }
