@@ -139,6 +139,7 @@ opendal-http-transport-reqwest = { version = "0.58.1", optional = true, default-
   "rustls-no-provider",
 ] }
 opendal-layer-logging = { version = "0.58.1", optional = true }
+opendal-layer-retry = { version = "0.58.1", optional = true }
 rand = "0.8.4"
 regex = "1.10.3"
 reqwest = { version = "0.13", default-features = false, features = [
@@ -300,6 +301,7 @@ gcs = [
 gha = [
   "opendal/services-ghac",
   "opendal-layer-logging",
+  "opendal-layer-retry",
   "opendal-http-transport-reqwest",
   "reqwest",
 ]
