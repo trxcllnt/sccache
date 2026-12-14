@@ -480,7 +480,11 @@ impl<T: ArgumentValue> ArgInfo<T> {
             | &ArgInfo::TakeArg(s, _, ArgDisposition::CanBeConcatenated(Some(d)))
                 if arg.len() > s.len() && arg.starts_with(s) =>
             {
-                arg.as_bytes()[s.len()].cmp(&d)
+                if arg.as_bytes()[s.len()] == d {
+                    Ordering::Equal
+                } else {
+                    s.cmp(arg)
+                }
             }
             _ => self.flag_str().cmp(arg),
         }
@@ -810,7 +814,7 @@ mod tests {
         assert_eq!(info.cmp("bar"), Ordering::Less);
         assert_eq!(info.cmp("-bar"), Ordering::Greater);
         assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Greater);
+        assert_eq!(info.cmp("-foobar"), Ordering::Less);
         assert_eq!(info.cmp("-foo="), Ordering::Equal);
         assert_eq!(info.cmp("-foo=bar"), Ordering::Equal);
 
@@ -819,7 +823,7 @@ mod tests {
         assert_eq!(info.cmp("bar"), Ordering::Less);
         assert_eq!(info.cmp("-bar"), Ordering::Greater);
         assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Greater);
+        assert_eq!(info.cmp("-foobar"), Ordering::Less);
         assert_eq!(info.cmp("-foo="), Ordering::Equal);
         assert_eq!(info.cmp("-foo=bar"), Ordering::Equal);
 
@@ -837,7 +841,7 @@ mod tests {
         assert_eq!(info.cmp("bar"), Ordering::Less);
         assert_eq!(info.cmp("-bar"), Ordering::Greater);
         assert_eq!(info.cmp("-qux"), Ordering::Less);
-        assert_eq!(info.cmp("-foobar"), Ordering::Greater);
+        assert_eq!(info.cmp("-foobar"), Ordering::Less);
         assert_eq!(info.cmp("-foo="), Ordering::Equal);
         assert_eq!(info.cmp("-foo=bar"), Ordering::Equal);
     }

@@ -348,6 +348,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("--no-version-ident", PassThroughFlag),
     take_arg!("--orig_src_file_name", OsString, Separated, PassThrough),
     take_arg!("--orig_src_path_name", OsString, Separated, PassThrough),
+    take_arg!("--output-file", PathBuf, CanBeConcatenated(b'='), Output),
     flag!("--static-host-stub", PassThroughFlag),
     take_arg!("--stub_file_name", PathBuf, Separated, ExtraOutput),
     take_arg!("--tile_bc_file_name", PathBuf, Separated, ExtraOutput),
@@ -356,8 +357,8 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-ftz", OsString, Concatenated(b'='), PassThrough),
     flag!("-lto", PassThroughFlag),
     take_arg!("-m", OsString, Concatenated, PassThrough),
-    take_arg!("-o", PathBuf, Separated, Output),
-    take_arg!("-olto", PathBuf, Separated, ExtraOutput),
+    take_arg!("-o", PathBuf, CanBeConcatenated(b'='), Output),
+    take_arg!("-olto", PathBuf, CanBeConcatenated(b'='), ExtraOutput),
     take_arg!("-prec_div", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-prec_sqrt", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-t", OsString, Concatenated, PassThrough),
@@ -403,26 +404,29 @@ mod test {
 
     #[test]
     fn test_parse_ptxas_input_by_ptx_extension() {
-        let args = os_strings(&[
-            "-arch=sm_80",
-            "kernel.ptx",
-            "--some-new-flag",
-            "-o",
-            "kernel.cubin",
-        ]);
+        for output_args in [
+            vec!["-o", "kernel.cubin"],
+            vec!["-o=kernel.cubin"],
+            vec!["--output-file", "kernel.cubin"],
+            vec!["--output-file=kernel.cubin"],
+        ] {
+            let mut args = os_strings(&["-arch=sm_80", "kernel.ptx", "--some-new-flag"]);
+            args.extend(os_strings(&output_args));
 
-        let parsed = match parse_arguments(&args, ".".as_ref(), Language::Cubin, &ptxas::ARGS[..]) {
-            CompilerArguments::Ok(parsed) => parsed,
-            other => panic!("Got unexpected parse result: {:?}", other),
-        };
+            let parsed =
+                match parse_arguments(&args, ".".as_ref(), Language::Cubin, &ptxas::ARGS[..]) {
+                    CompilerArguments::Ok(parsed) => parsed,
+                    other => panic!("Got unexpected parse result: {:?}", other),
+                };
 
-        assert_eq!(PathBuf::from("kernel.ptx"), parsed.input);
-        assert_eq!(
-            Some(&ArtifactDescriptor {
-                path: PathBuf::from(".").join("kernel.cubin"),
-                optional: false
-            }),
-            parsed.outputs.get("obj")
-        );
+            assert_eq!(PathBuf::from("kernel.ptx"), parsed.input);
+            assert_eq!(
+                Some(&ArtifactDescriptor {
+                    path: PathBuf::from(".").join("kernel.cubin"),
+                    optional: false
+                }),
+                parsed.outputs.get("obj")
+            );
+        }
     }
 }

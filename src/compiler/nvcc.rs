@@ -1098,7 +1098,7 @@ impl CompileCommandImpl for NvccCompileCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 enum NvccSubcommandKind {
     Preprocess,
     Compile,
@@ -1550,11 +1550,12 @@ fn create_nvcc_commands_graph(
 }
 
 counted_array!(static SIMPLE_ARGS: [ArgInfo<gcc::ArgData>; _] = [
-    take_arg!("--tile_bc_file_name", PathBuf, Separated, Output),
+    take_arg!("--output-file", PathBuf, CanBeConcatenated(b'='), Output),
+    take_arg!("--tile_bc_file_name", PathBuf, CanBeConcatenated(b'='), Output),
     take_arg!("-Fi", PathBuf, Concatenated, Output),
     take_arg!("-Fo", PathBuf, Concatenated, Output),
-    take_arg!("-o", PathBuf, Separated, Output),
-    take_arg!("-olto", OsString, Separated, PassThrough),
+    take_arg!("-o", PathBuf, CanBeConcatenated(b'='), Output),
+    take_arg!("-olto", PathBuf, CanBeConcatenated(b'='), PassThroughPath),
     take_arg!("/Fi", PathBuf, Concatenated, Output),
     take_arg!("/Fo", PathBuf, Concatenated, Output),
 ]);
@@ -1575,6 +1576,7 @@ fn parse_args_simple<I: IntoIterator<Item = OsString>>(args: I, cwd: &Path) -> P
     }
 
     if let Some(p) = None
+        .or_else(|| outputs.remove("--output-file"))
         .or_else(|| outputs.remove("-o"))
         .or_else(|| outputs.remove("-Fo"))
         .or_else(|| outputs.remove("/Fo"))
@@ -2848,6 +2850,21 @@ mod test {
 
     #[test]
     fn test_group_nvcc_subcommands_with_simt_only_cicc_input() {
+        check_group_nvcc_subcommands_with_ptx_verification("-o \"kernel.compute_80.cubin\"");
+    }
+
+    #[test]
+    fn test_group_nvcc_subcommands_with_ptxas_output_flags() {
+        for output in [
+            "--output-file \"kernel.compute_80.cubin\"",
+            "-o=kernel.compute_80.cubin",
+            "--output-file=kernel.compute_80.cubin",
+        ] {
+            check_group_nvcc_subcommands_with_ptx_verification(output);
+        }
+    }
+
+    fn check_group_nvcc_subcommands_with_ptx_verification(output: &str) {
         let bin_dir = tempfile::tempdir().unwrap();
 
         #[cfg(windows)]
@@ -2860,28 +2877,41 @@ mod test {
         }
 
         let path = bin_dir.path().to_string_lossy();
+
+        // nvcc -x cu -dc kernel.cu -o kernel.o "-gencode=arch=compute_80,code=sm_80" "-gencode=arch=compute_120,code=compute_120" --dryrun --keep
         #[cfg(windows)]
         let dryrun = format!(
-            r#"#$ PATH={path}
-#$ cl -D__CUDACC__ -E -x c++ "kernel.cu" > "kernel.cpp4.ii"
-#$ cudafe++ --gen_c_file_name "kernel.cudafe1.cpp" --stub_file_name "kernel.cudafe1.stub.c" --module_id_file_name "kernel.module_id" --simt-only "kernel.cpp4.ii"
-#$ cl -D__CUDA_ARCH__=800 -D__CUDACC__ -E -x c++ "kernel.cu" > "kernel.cpp1.ii"
-#$ cicc --device-c -arch compute_80 --module_id_file_name "kernel.module_id" --gen_c_file_name "kernel.cudafe1.c" --stub_file_name "kernel.cudafe1.stub.c" --gen_device_file_name "kernel.cudafe1.gpu" "kernel.cpp1.ii" --simt-only -o "kernel.ptx"
-#$ ptxas -arch=sm_80 --compile-only "kernel.ptx" -o "kernel.cubin"
-#$ fatbinary --create="kernel.fatbin" "--image3=kind=elf,sm=80,file=kernel.cubin" --embedded-fatbin="kernel.fatbin.c" --device-c
-#$ cl -D__CUDA_ARCH__=800 -D__CUDACC__ -c -x c++ "kernel.cudafe1.cpp" -Fo"kernel.o"
+            r#"#$ CICC_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin/../nvvm/bin
+#$ PATH={path}
+#$ cl.exe > "kernel.cpp4.ii" -D__CUDA_ARCH_LIST__=800,1200 -nologo -E -TP -EHsc -D__CUDACC__ -D__NVCC__ -D__CUDACC_RDC__  "-IC:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin/../include" "-IC:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin/../include/cccl"      -D__CUDACC_VER_MAJOR__=13 -D__CUDACC_VER_MINOR__=3 -D__CUDACC_VER_BUILD__=73 -D__CUDA_API_VER_MAJOR__=13 -D__CUDA_API_VER_MINOR__=3 -D__NVCC_DIAG_PRAGMA_SUPPORT__=1 -D__CUDACC_DEVICE_ATOMIC_BUILTINS__=1 -FI "cuda_runtime.h" "kernel.cu"
+#$ cudafe++ --ms_c++14 --device-hidden-visibility --microsoft_version=1951 --msvc_target_version=1951 --compiler_bindir "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.51.36231/bin/HostX64/x64/../../../../../../.." --sdk_dir "C:/Program Files (x86)/Windows Kits/10/" --display_error_number --orig_src_file_name "kernel.cu" --orig_src_path_name "C:\Users\ptaylor\dev\cccl\kernel.cu" --allow_managed  --device-c --m64 --parse_templates --gen_c_file_name "kernel.compute_120.cudafe1.cpp" --stub_file_name "kernel.compute_120.cudafe1.stub.c" --gen_module_id_file --module_id_file_name "kernel.module_id" --simt-only "kernel.cpp4.ii"
+#$ cl.exe > "kernel.compute_80.cpp1.ii" -D__CUDA_ARCH__=800 -D__CUDA_ARCH_LIST__=800,1200 -nologo -E -TP  -DCUDA_DOUBLE_MATH_FUNCTIONS -EHsc -D__CUDACC__ -D__NVCC__ -D__CUDACC_RDC__  "-IC:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin/../include" "-IC:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin/../include/cccl"      -D__CUDACC_VER_MAJOR__=13 -D__CUDACC_VER_MINOR__=3 -D__CUDACC_VER_BUILD__=73 -D__CUDA_API_VER_MAJOR__=13 -D__CUDA_API_VER_MINOR__=3 -D__NVCC_DIAG_PRAGMA_SUPPORT__=1 -D__CUDACC_DEVICE_ATOMIC_BUILTINS__=1 -FI "cuda_runtime.h" "kernel.cu"
+#$ ""%CICC_PATH%\cicc" --ms_c++14 --device-hidden-visibility --microsoft_version=1951 --msvc_target_version=1951 --compiler_bindir "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.51.36231/bin/HostX64/x64/../../../../../../.." --sdk_dir "C:/Program Files (x86)/Windows Kits/10/" --display_error_number --orig_src_file_name "kernel.cu" --orig_src_path_name "C:\Users\ptaylor\dev\cccl\kernel.cu" --allow_managed  --device-c  -arch compute_80 -m64 --no-version-ident -ftz=0 -prec_div=1 -prec_sqrt=1 -fmad=1 --include_file_name "kernel.fatbin.c"  -tused --module_id_file_name "kernel.module_id" --gen_c_file_name "kernel.compute_80.cudafe1.c" --stub_file_name "kernel.compute_80.cudafe1.stub.c" --gen_device_file_name "kernel.compute_80.cudafe1.gpu"  "kernel.compute_80.cpp1.ii" --simt-only -o "kernel.compute_80.ptx""
+#$ ptxas -arch=sm_80 -m64 --compile-only "kernel.compute_80.ptx"  {output}
+#$ cl.exe > "kernel.compute_120.cpp1.ii" -D__CUDA_ARCH__=1200 -D__CUDA_ARCH_LIST__=800,1200 -nologo -E -TP  -DCUDA_DOUBLE_MATH_FUNCTIONS -EHsc -D__CUDACC__ -D__NVCC__ -D__CUDACC_RDC__  "-IC:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin/../include" "-IC:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin/../include/cccl"      -D__CUDACC_VER_MAJOR__=13 -D__CUDACC_VER_MINOR__=3 -D__CUDACC_VER_BUILD__=73 -D__CUDA_API_VER_MAJOR__=13 -D__CUDA_API_VER_MINOR__=3 -D__NVCC_DIAG_PRAGMA_SUPPORT__=1 -D__CUDACC_DEVICE_ATOMIC_BUILTINS__=1 -FI "cuda_runtime.h" "kernel.cu"
+#$ ""%CICC_PATH%\cicc" --ms_c++14 --device-hidden-visibility --microsoft_version=1951 --msvc_target_version=1951 --compiler_bindir "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.51.36231/bin/HostX64/x64/../../../../../../.." --sdk_dir "C:/Program Files (x86)/Windows Kits/10/" --display_error_number --orig_src_file_name "kernel.cu" --orig_src_path_name "C:\Users\ptaylor\dev\cccl\kernel.cu" --allow_managed  --device-c  -arch compute_120 -m64 --no-version-ident -ftz=0 -prec_div=1 -prec_sqrt=1 -fmad=1 --include_file_name "kernel.fatbin.c"  -tused --module_id_file_name "kernel.module_id" --gen_c_file_name "kernel.compute_120.cudafe1.c" --stub_file_name "kernel.compute_120.cudafe1.stub.c" --gen_device_file_name "kernel.compute_120.cudafe1.gpu"  "kernel.compute_120.cpp1.ii" --simt-only -o "kernel.compute_120.ptx""
+#$ ptxas -arch=compute_120 -m64 --compile-only "kernel.compute_120.ptx"
+#$ fatbinary --create="kernel.fatbin" -64 --cmdline="--compile-only " --cicc-cmdline="-ftz=0 -prec_div=1 -prec_sqrt=1 -fmad=1 " "--image3=kind=elf,sm=80,file=kernel.compute_80.cubin" "--image3=kind=ptx,sm=120,file=kernel.compute_120.ptx" --embedded-fatbin="kernel.fatbin.c"  --device-c
+#$ cl.exe -Fo"kernel.o" -D__CUDA_ARCH__=1200 -D__CUDA_ARCH_LIST__=800,1200 -nologo -c -TP  -DCUDA_DOUBLE_MATH_FUNCTIONS -EHsc "-IC:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin/../include" "-IC:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin/../include/cccl"     "kernel.compute_120.cudafe1.cpp"
 "#
         );
+
+        // nvcc -x cu -dc kernel.cu -o kernel.o "-gencode=arch=compute_80,code=sm_80" "-gencode=arch=compute_120,code=compute_120" --dryrun --keep
         #[cfg(not(windows))]
         let dryrun = format!(
-            r#"#$ PATH={path}
-#$ gcc -D__CUDACC__ -E -x c++ "kernel.cu" -o "kernel.cpp4.ii"
-#$ cudafe++ --gen_c_file_name "kernel.cudafe1.cpp" --stub_file_name "kernel.cudafe1.stub.c" --module_id_file_name "kernel.module_id" --simt-only "kernel.cpp4.ii"
-#$ gcc -D__CUDA_ARCH__=800 -D__CUDACC__ -E -x c++ "kernel.cu" -o "kernel.cpp1.ii"
-#$ cicc --device-c -arch compute_80 --module_id_file_name "kernel.module_id" --gen_c_file_name "kernel.cudafe1.c" --stub_file_name "kernel.cudafe1.stub.c" --gen_device_file_name "kernel.cudafe1.gpu" "kernel.cpp1.ii" --simt-only -o "kernel.ptx"
-#$ ptxas -arch=sm_80 --compile-only "kernel.ptx" -o "kernel.cubin"
-#$ fatbinary --create="kernel.fatbin" "--image3=kind=elf,sm=80,file=kernel.cubin" --embedded-fatbin="kernel.fatbin.c" --device-c
-#$ gcc -D__CUDA_ARCH__=800 -D__CUDACC__ -c -x c++ "kernel.cudafe1.cpp" -o "kernel.o"
+            r#"#$ CICC_PATH=/usr/local/cuda/bin/../nvvm/bin
+#$ PATH={path}
+#$ gcc -D__CUDA_ARCH_LIST__=800,1200 -E -x c++ -D__CUDACC__ -D__NVCC__ -D__CUDACC_RDC__  "-I/usr/local/cuda/bin/../targets/x86_64-linux/include"   "-isystem" "/usr/local/cuda/bin/../targets/x86_64-linux/include/cccl"    -D__CUDACC_VER_MAJOR__=13 -D__CUDACC_VER_MINOR__=5 -D__CUDACC_VER_BUILD__=37 -D__CUDA_API_VER_MAJOR__=13 -D__CUDA_API_VER_MINOR__=5 -D__NVCC_DIAG_PRAGMA_SUPPORT__=1 -D__CUDACC_DEVICE_ATOMIC_BUILTINS__=1 -include "cuda_runtime.h" -m64 "kernel.cu" -o "kernel.cpp4.ii"
+#$ cudafe++ --c++17 --device-hidden-visibility --gnu_version=140300 --display_error_number --orig_src_file_name "kernel.cu" --orig_src_path_name "kernel.cu" --allow_managed  --device-c  --m64 --parse_templates --gen_c_file_name "kernel.compute_120.cudafe1.cpp" --stub_file_name "kernel.compute_120.cudafe1.stub.c" --gen_module_id_file --module_id_file_name "kernel.module_id" --simt-only "kernel.cpp4.ii"
+#$ gcc -D__CUDA_ARCH__=800 -D__CUDA_ARCH_LIST__=800,1200 -E -x c++  -DCUDA_DOUBLE_MATH_FUNCTIONS -D__CUDACC__ -D__NVCC__ -D__CUDACC_RDC__  "-I/usr/local/cuda/bin/../targets/x86_64-linux/include"   "-isystem" "/usr/local/cuda/bin/../targets/x86_64-linux/include/cccl"    -D__CUDACC_VER_MAJOR__=13 -D__CUDACC_VER_MINOR__=5 -D__CUDACC_VER_BUILD__=37 -D__CUDA_API_VER_MAJOR__=13 -D__CUDA_API_VER_MINOR__=5 -D__NVCC_DIAG_PRAGMA_SUPPORT__=1 -D__CUDACC_DEVICE_ATOMIC_BUILTINS__=1 -include "cuda_runtime.h" -m64 "kernel.cu" -o "kernel.compute_80.cpp1.ii"
+#$ "$CICC_PATH/cicc" --c++17 --device-hidden-visibility --gnu_version=140300 --display_error_number --orig_src_file_name "kernel.cu" --orig_src_path_name "kernel.cu" --allow_managed  --device-c   -arch compute_80 -m64 --no-version-ident -ftz=0 -prec_div=1 -prec_sqrt=1 -fmad=1 --include_file_name "kernel.fatbin.c"  -tused --module_id_file_name "kernel.module_id" --gen_c_file_name "kernel.compute_80.cudafe1.c" --stub_file_name "kernel.compute_80.cudafe1.stub.c" --gen_device_file_name "kernel.compute_80.cudafe1.gpu"  "kernel.compute_80.cpp1.ii" --simt-only -o "kernel.compute_80.ptx"
+#$ ptxas -arch=sm_80 -m64 --compile-only  "kernel.compute_80.ptx"  {output}
+#$ gcc -D__CUDA_ARCH__=1200 -D__CUDA_ARCH_LIST__=800,1200 -E -x c++  -DCUDA_DOUBLE_MATH_FUNCTIONS -D__CUDACC__ -D__NVCC__ -D__CUDACC_RDC__  "-I/usr/local/cuda/bin/../targets/x86_64-linux/include"   "-isystem" "/usr/local/cuda/bin/../targets/x86_64-linux/include/cccl"    -D__CUDACC_VER_MAJOR__=13 -D__CUDACC_VER_MINOR__=5 -D__CUDACC_VER_BUILD__=37 -D__CUDA_API_VER_MAJOR__=13 -D__CUDA_API_VER_MINOR__=5 -D__NVCC_DIAG_PRAGMA_SUPPORT__=1 -D__CUDACC_DEVICE_ATOMIC_BUILTINS__=1 -include "cuda_runtime.h" -m64 "kernel.cu" -o "kernel.compute_120.cpp1.ii"
+#$ "$CICC_PATH/cicc" --c++17 --device-hidden-visibility --gnu_version=140300 --display_error_number --orig_src_file_name "kernel.cu" --orig_src_path_name "kernel.cu" --allow_managed  --device-c   -arch compute_120 -m64 --no-version-ident -ftz=0 -prec_div=1 -prec_sqrt=1 -fmad=1 --include_file_name "kernel.fatbin.c"  -tused --module_id_file_name "kernel.module_id" --gen_c_file_name "kernel.compute_120.cudafe1.c" --stub_file_name "kernel.compute_120.cudafe1.stub.c" --gen_device_file_name "kernel.compute_120.cudafe1.gpu"  "kernel.compute_120.cpp1.ii" --simt-only -o "kernel.compute_120.ptx"
+#$ ptxas -arch=compute_120 -m64 --compile-only  "kernel.compute_120.ptx"
+#$ fatbinary --create="kernel.fatbin" -64 --cmdline="--compile-only  " --cicc-cmdline="-ftz=0 -prec_div=1 -prec_sqrt=1 -fmad=1 " "--image3=kind=elf,sm=80,file=kernel.compute_80.cubin" "--image3=kind=ptx,sm=120,file=kernel.compute_120.ptx" --embedded-fatbin="kernel.fatbin.c"  --device-c
+#$ gcc -D__CUDA_ARCH__=1200 -D__CUDA_ARCH_LIST__=800,1200 -c -x c++  -DCUDA_DOUBLE_MATH_FUNCTIONS -Wno-psabi "-I/usr/local/cuda/bin/../targets/x86_64-linux/include"   "-isystem" "/usr/local/cuda/bin/../targets/x86_64-linux/include/cccl"   -m64 "kernel.compute_120.cudafe1.cpp" -o "kernel.o"
+
 "#
         );
 
@@ -2906,7 +2936,7 @@ mod test {
         let (_nvcc_internal_files, groups) = group_nvcc_subcommands_by_compilation_stage(
             &creator,
             &bin_dir.path().join("nvcc"),
-            &["-c", "kernel.cu", "-o", "kernel.o"].map(OsString::from),
+            &["-dc", "kernel.cu", "-o", "kernel.o"].map(OsString::from),
             &NvccCompileFlag::Device,
             bin_dir.path(),
             bin_dir.path(),
@@ -2923,7 +2953,7 @@ mod test {
             .find(|group| {
                 group
                     .iter()
-                    .any(|cmd| cmd.exe.file_stem().and_then(|stem| stem.to_str()) == Some("cicc"))
+                    .any(|cmd| cmd.args.iter().any(|arg| arg == "kernel.compute_80.ptx"))
             })
             .expect("missing device compile group");
 
@@ -2947,6 +2977,17 @@ mod test {
             .find(|cmd| cmd.exe.file_stem().and_then(|stem| stem.to_str()) == Some("ptxas"))
             .unwrap();
         assert!(ptxas.args.iter().any(|arg| arg.ends_with(".ptx")));
+        assert_eq!(NvccSubcommandKind::Compile, ptxas.kind);
+
+        let virtual_ptxas = groups
+            .iter()
+            .flatten()
+            .find(|cmd| {
+                cmd.exe.file_stem().and_then(|stem| stem.to_str()) == Some("ptxas")
+                    && cmd.args.iter().any(|arg| arg == "kernel.compute_120.ptx")
+            })
+            .expect("missing virtual-only ptxas command");
+        assert_eq!(NvccSubcommandKind::Other, virtual_ptxas.kind);
     }
 
     #[test]
