@@ -64,6 +64,24 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LOGGING_ENV: &str = "SCCACHE_LOG";
 pub const SERVER_LOG_ENV: &str = "SCCACHE_SERVER_LOG";
 
+// See `--cfg pgo_training` in scripts/build-pgo.sh.
+#[cfg(all(pgo_training, windows))]
+unsafe extern "C" {
+    fn __llvm_profile_write_file() -> i32;
+}
+
+/// Terminates the process with `code`, flushing the PGO counters when the
+/// binary was built for profile training on Windows.
+fn exit(code: i32) -> ! {
+    #[cfg(all(pgo_training, windows))]
+    // SAFETY: the profiling runtime that defines it is linked in by the
+    // `-Cprofile-generate` build that sets this cfg.
+    unsafe {
+        __llvm_profile_write_file();
+    }
+    std::process::exit(code)
+}
+
 pub fn main() {
     // We only care if it's `1`
     init_logging(env::var("SCCACHE_START_SERVER").is_ok_and(|x| x == "1"));
@@ -80,12 +98,12 @@ pub fn main() {
                 for source in some_other_err.chain().skip(1) {
                     println!("sccache: caused by: {source}");
                 }
-                std::process::exit(1);
+                exit(1);
             }
         },
     };
 
-    std::process::exit(match commands::run_command(command) {
+    exit(match commands::run_command(command) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sccache: error: {e:?}");
