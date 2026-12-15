@@ -144,7 +144,6 @@ rand = "0.8.4"
 regex = "1.10.3"
 reqwest = { version = "0.13", default-features = false, features = [
   "charset",
-  "hickory-dns",
   "http2",
   "json",
   "rustls-no-provider",
@@ -199,7 +198,6 @@ celery = { git = "https://github.com/trxcllnt/rusty-celery.git", branch = "sccac
   "codegen",
   "msgpack",
   "rustls-native-certs",
-  "hickory-dns",
   "rustls--ring",
 ] }
 nix = { version = "0.30.0", optional = true, features = [
