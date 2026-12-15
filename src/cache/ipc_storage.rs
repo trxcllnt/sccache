@@ -11,7 +11,7 @@
 // limitations under the License.
 
 use crate::{
-    cache::{GetPathResult, cache::Storage, cache_io::Cache},
+    cache::{GetPathResult, cache_io::Cache, storage::Storage},
     client::ServerConnection,
     config::CacheMode,
     errors::*,
