@@ -375,7 +375,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("--save-temps=cwd", TooHardFlag),
     flag!("--save-temps=obj", TooHardFlag),
     take_arg!("--serialize-diagnostics", PathBuf, Separated, SerializeDiagnostics),
-    take_arg!("--sysroot", PathBuf, Separated, PassThroughPath),
+    take_arg!("--sysroot", PathBuf, CanBeSeparated(b'='), PassThroughPath),
     flag!("--write-dependencies", WriteDependencies),
     flag!("--write-user-dependencies", WriteUserDependencies),
     take_arg!("-A", OsString, Separated, PassThrough),
@@ -1881,7 +1881,7 @@ mod test {
             ])
         );
         assert_eq!(
-            ovec!["--sysroot=/opt/sysroot"],
+            ovec!["--sysroot", "/opt/sysroot"],
             parse(stringvec![
                 "-c",
                 "foo.c",
