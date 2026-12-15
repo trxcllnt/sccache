@@ -60,13 +60,10 @@ impl Storage for MockStorage {
         if let Some(delay) = self.delay {
             sleep(delay).await;
         }
-        #[allow(deprecated)]
-        let next = match self.rx.lock().await.try_next() {
+        match self.rx.lock().await.try_recv() {
             Ok(next) => next,
             Err(_) => return Ok(Cache::Miss),
-        };
-
-        next.expect("MockStorage get called but no get results available")
+        }
     }
 
     async fn del(&self, _key: &str) -> Result<()> {

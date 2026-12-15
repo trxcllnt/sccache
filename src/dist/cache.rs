@@ -857,7 +857,7 @@ mod server {
             let (misses, inputs) =
                 crate::util::join_all(files.values().unique().cloned().map(|hash| async move {
                     self.load_file(hash.clone()).await.map_err(|err| {
-                        tracing::error!("Error loading input file: {err:?}");
+                        tracing::error!("Error loading input file: {err}");
                         hash
                     })
                 }))

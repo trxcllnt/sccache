@@ -78,10 +78,10 @@ directories = "5.0.1"
 dunce = "1.0.5"
 encoding_rs = "0.8"
 env_logger = "0.11"
-filetime = "0.2"
+filetime = "0.2.29"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 fs-err = "3"
-futures = "0.3"
+futures = "0.3.32"
 gzp = { version = "2", default-features = false, features = ["deflate_rust"] }
 http = "1.0"
 http-body-util = { version = "0.1", optional = true }
@@ -166,7 +166,7 @@ shlex = "2.0.1"
 strip-ansi-escapes = "0.2"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 tar = "0.4.46"
-tempfile = "3"
+tempfile = "3.20"
 tokio = { version = "1", features = ["full"] }
 tokio-retry2 = { version = "0.5", features = ["jitter"] }
 tokio-serde = "0.9"
@@ -223,8 +223,8 @@ version-compare = { version = "0.1.1", optional = true }
 
 # dist-tests only (tests/oauth.rs). As a dev-dependency it would be built by
 # every test build and turn on serde_json/preserve_order for all of them.
-thirtyfour = { version = "0.36", optional = true, default-features = false, features = [
-  "reqwest",
+thirtyfour = { version = "0.38.3", optional = true, default-features = false, features = [
+  "reqwest"
 ] }
 
 # bench only (benches/sccache_bench.rs). As a dev-dependency it would be built
