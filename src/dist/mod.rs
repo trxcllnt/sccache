@@ -534,10 +534,24 @@ pub fn strings_to_osstrings(strings: &[String]) -> Vec<OsString> {
         .collect::<Vec<_>>()
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum JobInput {
     Data(opendal::Buffer),
     File(PathBuf),
+}
+
+#[cfg(test)]
+impl Eq for JobInput {}
+
+#[cfg(test)]
+impl PartialEq for JobInput {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Data(l0), Self::Data(r0)) => l0.clone().eq(r0.clone()),
+            (Self::File(l0), Self::File(r0)) => l0 == r0,
+            _ => false,
+        }
+    }
 }
 
 impl JobInput {

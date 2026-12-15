@@ -2970,6 +2970,8 @@ impl pkg::InputsPackager for RustInputsPackager {
                 // we've been able to use a dependency searcher then we can filter down just candidates for that
                 // crate, otherwise we need to send everything.
                 for crate_link_path in crate_link_paths {
+                    package.add_dir(&crate_link_path)?;
+
                     let dir_entries = match fs::read_dir(crate_link_path) {
                         Ok(iter) => iter,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -5627,5 +5629,101 @@ foo.rs:
         ));
         assert!(!is_rmeta_artifact_notification(b"not json\n"));
         assert!(!is_rmeta_artifact_notification(b""));
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[test]
+    fn test_write_inputs_parent_dir_components() {
+        use crate::dist::pkg::InputsPackager;
+
+        let tempdir = tempfile::Builder::new()
+            .prefix("sccache_test")
+            .tempdir()
+            .unwrap();
+        let root = tempdir.path();
+
+        fs::create_dir_all(root.join("sysdeps/nptl/bits")).unwrap();
+        fs::create_dir_all(root.join("sysdeps/nptl/bits-other")).unwrap();
+        fs::create_dir_all(root.join("sysdeps/x86/nptl/bits")).unwrap();
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::create_dir_all(root.join("deps/empty_link_sub")).unwrap();
+        fs::write(root.join("sysdeps/nptl/mod.rs"), b"mod struct_mutex;\n").unwrap();
+        fs::write(
+            root.join("sysdeps/nptl/bits-other/sibling.rs"),
+            b"pub struct Sibling;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sysdeps/x86/nptl/bits/struct_mutex.rs"),
+            b"pub struct Mutex;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sysdeps/x86/nptl/bits/cond.rs"),
+            b"pub struct Cond;\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/sub/helper.rs"), b"pub fn h() {}\n").unwrap();
+        fs::write(root.join("src/lib.rs"), b"mod sub;\n").unwrap();
+
+        let packager = Box::new(RustInputsPackager {
+            env_vars: vec![],
+            crate_link_paths: vec![root.join("deps/empty_link_sub/..")],
+            crate_types: CrateTypes {
+                rlib: true,
+                staticlib: false,
+            },
+            inputs: vec![
+                root.join("sysdeps/nptl/mod.rs"),
+                root.join("sysdeps/nptl/bits-other/sibling.rs"),
+                root.join("sysdeps/nptl/bits/../../x86/nptl/bits/struct_mutex.rs"),
+                root.join("sysdeps/nptl/bits/../../x86/nptl/bits/cond.rs"),
+                root.join("src/sub/helper.rs"),
+                root.join("src/sub/../lib.rs"),
+            ],
+            output_dirs: vec![root.to_owned()],
+            rlib_dep_reader: None,
+        });
+
+        let (contents, inputs) = packager
+            .describe_inputs(&mut dist::PathTransformer::new())
+            .wait()
+            .unwrap();
+
+        let mut pt = dist::PathTransformer::new();
+        let mut dist_rel = |rel: &str| pt.as_dist(root.join(rel)).unwrap();
+
+        assert_eq!(inputs, Default::default());
+        assert_eq!(contents.links, Default::default());
+
+        assert_eq!(
+            contents.dirs,
+            [
+                "",
+                "deps",
+                "deps/empty_link_sub",
+                "sysdeps/nptl/bits",
+                "sysdeps/nptl",
+                "src/sub",
+            ]
+            .into_iter()
+            .map(|rel| (dist_rel(rel), root.join(rel)))
+            .collect()
+        );
+
+        assert_eq!(
+            contents.files,
+            [
+                "sysdeps/nptl/mod.rs",
+                "sysdeps/nptl/bits-other/sibling.rs",
+                "sysdeps/x86/nptl/bits/struct_mutex.rs",
+                "sysdeps/x86/nptl/bits/cond.rs",
+                "src/sub/helper.rs",
+                "src/lib.rs",
+            ]
+            .into_iter()
+            .map(|rel| (dist_rel(rel), root.join(rel)))
+            .collect()
+        );
     }
 }

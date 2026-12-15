@@ -41,7 +41,7 @@ use std::{
     borrow::Cow,
     cell::Cell,
     cmp::Eq,
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     env::consts::DLL_EXTENSION,
     ffi::{OsStr, OsString},
     fmt::Debug,
@@ -2662,8 +2662,8 @@ pub fn simplify_path<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
 }
 
 pub struct SimplifyPath<'a> {
-    pub dirs: Option<&'a mut std::collections::BTreeSet<PathBuf>>,
-    pub resolved_symlinks: Option<&'a mut std::collections::BTreeMap<PathBuf, PathBuf>>,
+    pub dirs: Option<&'a mut BTreeSet<PathBuf>>,
+    pub resolved_symlinks: Option<&'a mut BTreeMap<PathBuf, PathBuf>>,
 }
 
 impl SimplifyPath<'_> {
@@ -2695,7 +2695,12 @@ impl SimplifyPath<'_> {
                     if final_path.is_symlink() {
                         bail!("Cannot handle symlinks in parent paths")
                     }
-                    if let Some(dirs) = self.dirs.as_mut() {
+                    if let Some(dirs) = self.dirs.as_mut()
+                        && matches!(
+                            final_path.components().next_back(),
+                            Some(Component::Normal(_))
+                        )
+                    {
                         dirs.insert(final_path.clone());
                     }
                     final_path.pop();
@@ -3267,15 +3272,19 @@ pub fn resolve_compiler_avoiding_wrapper(
 #[cfg(test)]
 mod tests {
     use super::{
-        Digest, OsStrExt, TimeMacroFinder, block_on, exit_status_from_code, hash_all_archives,
-        hash_all_externs, resolve_compiler_avoiding_wrapper,
+        Digest, OsStrExt, SimplifyPath, TimeMacroFinder, block_on, exit_status_from_code,
+        hash_all_archives, hash_all_externs, resolve_compiler_avoiding_wrapper,
     };
     use crate::test::utils::single_threaded_runtime;
-    use object::write::Object as WriteObject;
-    use object::{Architecture, BinaryFormat, Endianness, SectionKind};
-    use std::env::consts::DLL_EXTENSION;
-    use std::ffi::{OsStr, OsString};
-    use std::path::Path;
+    use object::{
+        Architecture, BinaryFormat, Endianness, SectionKind, write::Object as WriteObject,
+    };
+    use std::{
+        collections::BTreeSet,
+        env::consts::DLL_EXTENSION,
+        ffi::{OsStr, OsString},
+        path::Path,
+    };
 
     fn object_with(metadata: &[u8], code: &[u8]) -> Vec<u8> {
         let mut obj = WriteObject::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
@@ -4674,6 +4683,51 @@ mod tests {
 
             // Test the conversion from UTF-16 to the OEM codepage
             assert_eq!(wide_char_to_multi_byte(&INPUT_WORDS).unwrap(), INPUT_BYTES);
+        }
+    }
+
+    #[test]
+    fn test_simplify_path_and_dirs() {
+        let root = if cfg!(windows) {
+            Path::new(r"C:\src")
+        } else {
+            Path::new("/src")
+        };
+
+        // Traversal at filesystem root should not record the root itself.
+        let fs_root = if cfg!(windows) {
+            Path::new(r"C:\")
+        } else {
+            Path::new("/")
+        };
+
+        for (original, transformed, traversed) in [
+            (
+                root.join("nptl/bits/../../x86/./nptl/bits/struct_mutex.rs"), // original
+                root.join("x86/nptl/bits/struct_mutex.rs"),                   // transformed
+                [root.join("nptl/bits"), root.join("nptl")].into(),           // traversed
+            ),
+            (
+                root.join("a/../b/../c.rs"),             // original
+                root.join("c.rs"),                       // transformed
+                [root.join("a"), root.join("b")].into(), // traversed
+            ),
+            (
+                fs_root.join("../foo.rs"), // original
+                fs_root.join("foo.rs"),    // transformed
+                [].into(),                 // traversed
+            ),
+        ] {
+            let mut dirs = BTreeSet::new();
+            let simplified = SimplifyPath {
+                dirs: Some(&mut dirs),
+                resolved_symlinks: None,
+            }
+            .simplify(&original)
+            .unwrap();
+
+            assert_eq!(simplified, transformed);
+            assert_eq!(dirs, traversed);
         }
     }
 }
