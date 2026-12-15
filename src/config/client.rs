@@ -2454,7 +2454,6 @@ mod test {
     mod s3 {
 
         use super::*;
-        use serial_test::serial;
 
         #[test]
         fn config_from_env() -> Result<()> {
@@ -2526,26 +2525,23 @@ mod test {
         }
 
         #[test]
-        #[serial(config_from_env)]
         fn no_credentials_conflict() -> Result<()> {
             drop(env_logger::try_init());
 
-            unsafe {
-                std::env::set_var("AWS_ACCESS_KEY_ID", "aws-access-key-id");
-                std::env::set_var("AWS_SECRET_ACCESS_KEY", "aws-secret-access-key");
-            }
-
-            let err_str = Config::from_vars([
-                ("SCCACHE_S3_NO_CREDENTIALS", "true"),
-                ("SCCACHE_BUCKET", "my-bucket"),
-            ])
-            .unwrap_err()
-            .to_string();
-
-            unsafe {
-                std::env::remove_var("AWS_ACCESS_KEY_ID");
-                std::env::remove_var("AWS_SECRET_ACCESS_KEY");
-            }
+            let err_str = temp_env::with_vars(
+                [
+                    ("AWS_ACCESS_KEY_ID", Some("aws-access-key-id")),
+                    ("AWS_SECRET_ACCESS_KEY", Some("aws-secret-access-key")),
+                ],
+                || {
+                    Config::from_vars([
+                        ("SCCACHE_S3_NO_CREDENTIALS", "true"),
+                        ("SCCACHE_BUCKET", "my-bucket"),
+                    ])
+                    .unwrap_err()
+                    .to_string()
+                },
+            );
 
             assert_eq!(
                 "If setting S3 credentials, SCCACHE_CACHE_S3_NO_CREDENTIALS must not be set.",
@@ -2556,15 +2552,17 @@ mod test {
         }
 
         #[test]
-        #[serial(config_from_env)]
         fn no_credentials_invalid() -> Result<()> {
             drop(env_logger::try_init());
 
-            let config = Config::from_vars([
-                ("SCCACHE_S3_NO_CREDENTIALS", "yes"),
-                ("SCCACHE_BUCKET", "my-bucket"),
-            ])
-            .and_then(|config| config.validate_vars());
+            let config =
+                temp_env::with_vars_unset(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"], || {
+                    Config::from_vars([
+                        ("SCCACHE_S3_NO_CREDENTIALS", "yes"),
+                        ("SCCACHE_BUCKET", "my-bucket"),
+                    ])
+                    .and_then(|config| config.validate_vars())
+                });
 
             assert_eq!(
                 "SCCACHE_CACHE_S3_NO_CREDENTIALS: invalid value: 'yes', expected 'true', 'on', '1', 'false', 'off' or '0'",
@@ -2575,15 +2573,17 @@ mod test {
         }
 
         #[test]
-        #[serial(config_from_env)]
         fn no_credentials_valid_true() -> Result<()> {
             drop(env_logger::try_init());
 
-            let config = Config::from_vars([
-                ("SCCACHE_S3_NO_CREDENTIALS", "true"),
-                ("SCCACHE_BUCKET", "my-bucket"),
-            ])
-            .and_then(|config| config.validate_vars())?;
+            let config =
+                temp_env::with_vars_unset(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"], || {
+                    Config::from_vars([
+                        ("SCCACHE_S3_NO_CREDENTIALS", "true"),
+                        ("SCCACHE_BUCKET", "my-bucket"),
+                    ])
+                    .and_then(|config| config.validate_vars())
+                })?;
 
             assert_eq!(
                 config.cache,

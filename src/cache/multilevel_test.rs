@@ -17,7 +17,7 @@ use crate::{
     cache::{CacheRead, CacheWrite, StorageKind, disk::DiskCache, readonly::ReadOnlyStorage},
     config::ClientConfig,
 };
-use std::{collections::HashMap, env, fs, sync::Arc, time::Duration};
+use std::{collections::HashMap, fs, sync::Arc, time::Duration};
 use tempfile::Builder as TempBuilder;
 use tokio::{runtime::Builder as RuntimeBuilder, sync::Mutex, time::sleep};
 
@@ -527,7 +527,6 @@ fn test_remote_to_remote_backfill() {
 }
 
 #[test]
-#[serial_test::serial(config_from_env)]
 fn test_config_validation_invalid_level_name() {
     // Test that invalid level names are rejected
     let runtime = RuntimeBuilder::new_multi_thread()
@@ -537,12 +536,15 @@ fn test_config_validation_invalid_level_name() {
         .unwrap();
 
     // Set invalid level name
-    unsafe {
-        env::set_var("SCCACHE_MULTILEVEL_CHAIN", "disk,invalid_backend,s3");
-        env::set_var("SCCACHE_DIR", "/tmp/test-cache");
-    }
+    let config = temp_env::with_vars(
+        [
+            ("SCCACHE_MULTILEVEL_CHAIN", Some("disk,invalid_backend,s3")),
+            ("SCCACHE_DIR", Some("/tmp/test-cache")),
+        ],
+        ClientConfig::load,
+    );
 
-    let config = match ClientConfig::load() {
+    let config = match config {
         Ok(config) => config,
         Err(e) => {
             let err_msg = format!("{e}");
@@ -561,11 +563,6 @@ fn test_config_validation_invalid_level_name() {
     if let Err(e) = result {
         let err_msg = format!("{e}");
         assert!(err_msg.contains("Unknown cache level") || err_msg.contains("invalid_backend"));
-    }
-
-    unsafe {
-        env::remove_var("SCCACHE_MULTILEVEL_CHAIN");
-        env::remove_var("SCCACHE_DIR");
     }
 }
 
@@ -621,7 +618,6 @@ fn test_config_validation_single_level() {
 }
 
 #[test]
-#[serial_test::serial(config_from_env)]
 fn test_config_level_not_configured() {
     let runtime = RuntimeBuilder::new_multi_thread()
         .enable_all()
@@ -630,14 +626,17 @@ fn test_config_level_not_configured() {
         .unwrap();
 
     // Set level without configuration
-    unsafe {
-        env::set_var("SCCACHE_MULTILEVEL_CHAIN", "redis");
-        // Don't set SCCACHE_REDIS_ENDPOINT
-        env::remove_var("SCCACHE_REDIS");
-        env::remove_var("SCCACHE_REDIS_ENDPOINT");
-    }
+    let config = temp_env::with_vars(
+        [
+            ("SCCACHE_MULTILEVEL_CHAIN", Some("redis")),
+            // Don't set SCCACHE_REDIS_ENDPOINT
+            ("SCCACHE_REDIS", None),
+            ("SCCACHE_REDIS_ENDPOINT", None),
+        ],
+        ClientConfig::load,
+    );
 
-    let config = match ClientConfig::load() {
+    let config = match config {
         Ok(config) => config,
         Err(e) => {
             let err_msg = format!("{e}");
@@ -669,10 +668,6 @@ fn test_config_level_not_configured() {
                 || err_msg.contains("none could be built"),
             "Expected error about missing config or feature, got: {err_msg}"
         );
-    }
-
-    unsafe {
-        env::remove_var("SCCACHE_MULTILEVEL_CHAIN");
     }
 }
 

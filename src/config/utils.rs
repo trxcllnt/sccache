@@ -752,18 +752,7 @@ mod test {
     fn test_string_from_env_var() {
         let var_name = "TEST_SCCACHE_VAR";
         for value in [None, Some(""), Some("foo")] {
-            match value {
-                None => unsafe {
-                    std::env::remove_var(var_name);
-                },
-                Some(value) => unsafe {
-                    std::env::set_var(var_name, value);
-                },
-            }
-            let result = string_from_env_var(var_name);
-            unsafe {
-                std::env::remove_var(var_name);
-            }
+            let result = temp_env::with_var(var_name, value, || string_from_env_var(var_name));
 
             let expected = match value {
                 None | Some("") => None,
