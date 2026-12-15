@@ -26,7 +26,7 @@ use {
         collections::{BTreeMap, hash_map::RandomState},
         env::consts::{DLL_PREFIX, EXE_EXTENSION},
         io,
-        sync::{Arc, Mutex},
+        sync::Mutex,
     },
 };
 
@@ -62,6 +62,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process,
+    sync::Arc,
     sync::LazyLock,
     time,
 };

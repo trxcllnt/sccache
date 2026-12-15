@@ -3255,8 +3255,8 @@ pub fn resolve_compiler_avoiding_wrapper(
 #[cfg(test)]
 mod tests {
     use super::{
-        Digest, OsStrExt, TimeMacroFinder, block_on, exit_status_from_code, hash_all_archives, hash_all_externs,
-        resolve_compiler_avoiding_wrapper,
+        Digest, OsStrExt, TimeMacroFinder, block_on, exit_status_from_code, hash_all_archives,
+        hash_all_externs, resolve_compiler_avoiding_wrapper,
     };
     use crate::test::utils::single_threaded_runtime;
     use object::write::Object as WriteObject;

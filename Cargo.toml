@@ -224,7 +224,7 @@ version-compare = { version = "0.1.1", optional = true }
 # dist-tests only (tests/oauth.rs). As a dev-dependency it would be built by
 # every test build and turn on serde_json/preserve_order for all of them.
 thirtyfour = { version = "0.38.3", optional = true, default-features = false, features = [
-  "reqwest"
+  "reqwest",
 ] }
 
 # bench only (benches/sccache_bench.rs). As a dev-dependency it would be built
