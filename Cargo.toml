@@ -130,7 +130,7 @@ rustls = { version = "0.23", default-features = false, features = [
 
 mime = "0.3"
 notify-debouncer-full = { version = "0.7", optional = true }
-object = { version = "0.37", default-features = false, features = [
+object = { version = "0.40", default-features = false, features = [
   "read",
   "std",
 ] }
@@ -239,7 +239,7 @@ assert_cmd = "2.0.13"
 cc = "1.14"
 chrono = "0.4.42"
 filetime = "0.2"
-object = { version = "0.37", features = ["write"] }
+object = { version = "0.40", features = ["write"] }
 pastey = "0.2"
 predicates = "=3.1.0"
 serial_test = "3.1"
