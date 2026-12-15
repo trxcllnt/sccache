@@ -1560,7 +1560,7 @@ pub fn wide_char_to_multi_byte(wide_char_str: &[u16]) -> std::io::Result<Vec<u8>
 /// See https://msdn.microsoft.com/en-us/library/windows/desktop/dd319072(v=vs.85).aspx
 /// for more details.
 #[cfg(windows)]
-fn multi_byte_to_wide_char<B: AsRef<[u8]>>(
+pub(crate) fn multi_byte_to_wide_char<B: AsRef<[u8]>>(
     codepage: u32,
     flags: u32,
     multi_byte_str: B,
