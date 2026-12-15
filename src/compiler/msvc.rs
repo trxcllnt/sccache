@@ -27,8 +27,8 @@ use crate::{
     errors::*,
     mock_command::{CommandCreatorSync, RunCommand},
     util::{
-        OsStrExt, bytes_to_str, os_str_to_str, path_to_bytes, path_to_str, run_input_output,
-        run_input_output_timed,
+        OsStrExt, bytes_to_str, env_var_name_matches, os_str_to_str, path_to_bytes, path_to_str,
+        run_input_output, run_input_output_timed,
     },
 };
 use async_trait::async_trait;
@@ -77,35 +77,20 @@ impl CCompilerImpl for Msvc {
     ) -> CompilerArguments<ParsedArguments> {
         // Include MSVC's prepend/append flags envvars
         // https://learn.microsoft.com/en-us/cpp/build/reference/cl-environment-variables?view=msvc-170
-        let mut arguments = arguments.to_vec();
-
-        if let Some(prepend_flags) = env_vars
-            .iter()
-            .find(|(k, _)| k == "CL")
-            .and_then(|(_, v)| os_str_to_str(v).ok())
-        {
-            // Parse the `CL` environment variable value as MSVC flags.
-            arguments = [
-                SplitMsvcResponseFileArgs::from(&prepend_flags)
-                    .map(|s| s.into_arg_os_string())
-                    .collect::<Vec<_>>(),
-                arguments,
-            ]
-            .concat();
+        let Ok(prefix) = cl_env_args(env_vars, "CL") else {
+            return CompilerArguments::CannotCache("CL environment variable value broken", None);
+        };
+        let Ok(suffix) = cl_env_args(env_vars, "_CL_") else {
+            return CompilerArguments::CannotCache("_CL_ environment variable value broken", None);
+        };
+        if prefix.is_empty() && suffix.is_empty() {
+            return parse_arguments(arguments, cwd, self.is_clang);
         }
 
-        if let Some(append_flags) = env_vars
-            .iter()
-            .find(|(k, _)| k == "_CL_")
-            .and_then(|(_, v)| os_str_to_str(v).ok())
-        {
-            // Parse the `_CL_` environment variable value as MSVC flags.
-            arguments.extend(
-                SplitMsvcResponseFileArgs::from(&append_flags).map(|s| s.into_arg_os_string()),
-            );
-        }
-
-        parse_arguments(&arguments, cwd, self.is_clang)
+        let mut combined = prefix;
+        combined.extend_from_slice(arguments);
+        combined.extend(suffix);
+        parse_arguments(&combined, cwd, self.is_clang)
     }
 
     /// Run the C preprocessor to generate the dependencies file.
@@ -128,10 +113,7 @@ impl CCompilerImpl for Msvc {
             executable,
             parsed_args,
             cwd,
-            env_vars
-                .iter()
-                .filter(|(k, _)| k != "CL" && k != "_CL_")
-                .cloned(),
+            without_cl_env_vars(env_vars).into_iter(),
             &self.includes_prefix,
             self.is_clang,
         )
@@ -543,6 +525,46 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
 ]);
 
 // TODO: what to do with precompiled header flags? eg: /Yc, /YI, /Yu
+
+/// Options from `CL` are prepended and options from `_CL_` are appended.
+/// The first `#` in each token stands for `=`.
+fn cl_env_args(
+    env_vars: &[(OsString, OsString)],
+    name: &str,
+) -> std::result::Result<Vec<OsString>, &'static str> {
+    let Some((_, value)) = env_vars
+        .iter()
+        .find(|(key, _)| env_var_name_matches(key, name))
+    else {
+        return Ok(Vec::new());
+    };
+    let Ok(value) = os_str_to_str(value) else {
+        let error_message = match name {
+            "CL" => "non-utf8 CL environment variable value",
+            "_CL_" => "non-utf8 _CL_ environment variable value",
+            _ => "non-utf8 value of unexpected environment variable",
+        };
+        return Err(error_message);
+    };
+
+    Ok(SplitMsvcResponseFileArgs::from(&value)
+        .map(OsString::from)
+        .collect())
+}
+
+fn is_cl_env_var(key: &OsStr) -> bool {
+    env_var_name_matches(key, "CL") || env_var_name_matches(key, "_CL_")
+}
+
+/// `cl` applies `CL` and `_CL_` itself, so drop them after they have been
+/// folded into the command line.
+fn without_cl_env_vars(env_vars: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    env_vars
+        .iter()
+        .filter(|(key, _)| !is_cl_env_var(key))
+        .cloned()
+        .collect()
+}
 
 pub fn parse_arguments(
     arguments: &[OsString],
@@ -1335,11 +1357,7 @@ fn generate_compile_commands(
     Option<dist::CompileCommand>,
     Cacheable,
 )> {
-    let env_vars = env_vars
-        .iter()
-        .filter(|(k, _)| k != "CL" && k != "_CL_")
-        .cloned()
-        .collect::<Vec<_>>();
+    let env_vars = without_cl_env_vars(env_vars);
 
     let out_pretty = parsed_args.output_pretty();
 
@@ -1771,6 +1789,121 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_cl_env() {
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        let env = vec![
+            ("CL".into(), "/Zp2 /Ox /Ipath /DDEBUG#1 /DFOO#A#B".into()),
+            ("_CL_".into(), "/Foother.obj".into()),
+        ];
+        let ParsedArguments {
+            outputs,
+            common_args,
+            preprocessor_args,
+            ..
+        } = match msvc.parse_arguments(ParseArgs {
+            arguments: &args,
+            cwd: &cwd,
+            env_vars: &env,
+        }) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(common_args, ovec!["/Zp2"]);
+        assert_eq!(
+            preprocessor_args,
+            ovec!["/Ox", "/Ipath", "/DDEBUG#1", "/DFOO#A#B"]
+        );
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("other.obj"),
+                    optional: false
+                }
+            )
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_parse_arguments_cl_env_lowercase() {
+        let msvc = Msvc {
+            includes_prefix: String::new(),
+            is_clang: false,
+            version: None,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
+        let env = vec![
+            ("cl".into(), "/Zp2 /Ox /Ipath /DDEBUG#1".into()),
+            ("_cl_".into(), "/Foother.obj".into()),
+        ];
+        let ParsedArguments {
+            outputs,
+            common_args,
+            preprocessor_args,
+            ..
+        } = match msvc.parse_arguments(ParseArgs {
+            arguments: &args,
+            cwd: &cwd,
+            env_vars: &env,
+        }) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(common_args, ovec!["/Zp2"]);
+        assert_eq!(preprocessor_args, ovec!["/Ox", "/Ipath", "/DDEBUG#1"]);
+        assert_map_contains!(
+            outputs,
+            (
+                "obj",
+                ArtifactDescriptor {
+                    path: PathBuf::from("other.obj"),
+                    optional: false
+                }
+            )
+        );
+    }
+
+    fn non_utf8_os_string() -> OsString {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            // Unpaired surrogate: not valid Unicode.
+            OsString::from_wide(&[0xD800])
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xFF])
+        }
+    }
+
+    #[test]
+    fn test_cl_env_args_non_utf8() {
+        let value = non_utf8_os_string();
+        assert_eq!(
+            cl_env_args(&[("CL".into(), value.clone())], "CL"),
+            Err("non-utf8 CL environment variable value")
+        );
+        assert_eq!(
+            cl_env_args(&[("_CL_".into(), value.clone())], "_CL_"),
+            Err("non-utf8 _CL_ environment variable value")
+        );
+        assert_eq!(
+            cl_env_args(&[("OTHER".into(), value)], "OTHER"),
+            Err("non-utf8 value of unexpected environment variable")
+        );
     }
 
     #[test]
