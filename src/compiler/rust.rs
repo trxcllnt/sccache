@@ -488,6 +488,122 @@ where
     })
 }
 
+/// What the `rustc --emit=dep-info` and `rustc --print file-names` runs found,
+/// kept so that a later compile with the same inputs can skip them: the first
+/// parses and expands the whole crate, and was most of the work of a cache hit.
+#[derive(Clone, Debug)]
+struct RememberedDepInfo {
+    inputs: DepInfoInputs,
+    source_files: Vec<PathBuf>,
+    source_hashes: Vec<String>,
+    env_deps: Vec<(OsString, OsString)>,
+    dep_info: String,
+    outputs: Vec<String>,
+}
+
+/// The hashes of the externs, static libraries and target spec of a crate.
+type DepInfoInputs = (Vec<String>, Vec<String>, Vec<String>);
+
+impl RememberedDepInfo {
+    /// Whether the crate is still built against the same inputs, and its
+    /// source files still have the same contents.
+    async fn is_current(&self, inputs: &DepInfoInputs) -> bool {
+        self.inputs == *inputs
+            && hash_all(&self.source_files)
+                .await
+                .is_ok_and(|hashes| hashes == self.source_hashes)
+    }
+}
+
+/// [`RememberedDepInfo`] by [`dep_info_key`].
+static REMEMBERED_DEP_INFO: LazyLock<std::sync::Mutex<HashMap<String, RememberedDepInfo>>> =
+    LazyLock::new(Default::default);
+
+/// Bound on [`REMEMBERED_DEP_INFO`]; it is cleared when reached.
+const MAX_REMEMBERED_DEP_INFO: usize = 10_000;
+
+/// Environment variables left out of [`dep_info_key`]: they hold jobserver
+/// file descriptors, which change on every build.
+const DEP_INFO_KEY_IGNORED_ENV: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+
+/// Everything the dep-info and file-names runs get besides the files they
+/// read. The whole environment is included, not just what the cache key uses,
+/// since a proc macro could pick the files it reads from any variable. The
+/// [`DepInfoInputs`] are not, so that rustc does not have to wait for them when
+/// there is nothing to reuse.
+fn dep_info_key(
+    compiler_shlibs_digests: &[String],
+    version: &str,
+    arguments: &[OsString],
+    cwd: &Path,
+    env_vars: &[(OsString, OsString)],
+) -> String {
+    let mut m = Digest::new();
+    m.update(b"rust-dep-info-1");
+    for d in compiler_shlibs_digests {
+        m.update(d.as_bytes());
+    }
+    m.delimiter(b"version");
+    m.update(version.as_bytes());
+    m.delimiter(b"arguments");
+    for arg in arguments {
+        arg.hash(&mut HashToDigest { digest: &mut m });
+    }
+    m.delimiter(b"cwd");
+    cwd.hash(&mut HashToDigest { digest: &mut m });
+    m.delimiter(b"env");
+    let mut env_vars: Vec<_> = env_vars
+        .iter()
+        .filter(|(var, _)| !DEP_INFO_KEY_IGNORED_ENV.iter().any(|v| var == v))
+        .collect();
+    env_vars.sort();
+    for (var, val) in env_vars {
+        var.hash(&mut HashToDigest { digest: &mut m });
+        val.hash(&mut HashToDigest { digest: &mut m });
+    }
+    m.finish()
+}
+
+fn remembered_dep_info(key: &str) -> Option<RememberedDepInfo> {
+    REMEMBERED_DEP_INFO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
+type SourcesAndEnvDeps = (Vec<PathBuf>, Vec<String>, Vec<(OsString, OsString)>, String);
+
+fn remember_dep_info(
+    key: String,
+    inputs: DepInfoInputs,
+    (source_files, source_hashes, env_deps, dep_info): &SourcesAndEnvDeps,
+    outputs: &[String],
+) {
+    // Their values are not in the key, so they could change on reuse.
+    if env_deps
+        .iter()
+        .any(|(var, _)| DEP_INFO_KEY_IGNORED_ENV.iter().any(|v| var == v))
+    {
+        return;
+    }
+    let dep_info = RememberedDepInfo {
+        inputs,
+        source_files: source_files.clone(),
+        source_hashes: source_hashes.clone(),
+        env_deps: env_deps.clone(),
+        dep_info: dep_info.clone(),
+        outputs: outputs.to_vec(),
+    };
+    let mut remembered = REMEMBERED_DEP_INFO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if remembered.len() >= MAX_REMEMBERED_DEP_INFO {
+        remembered.clear();
+    }
+    remembered.insert(key, dep_info);
+}
+
 /// Parse dependency info from `file` and return a Vec of files mentioned, the env-deps,
 /// and the raw text. Treat paths as relative to `cwd`.
 fn parse_dep_file<T, U>(
@@ -1767,6 +1883,8 @@ where
             .flat_map(|arg| arg.iter_os_strings())
             .collect();
 
+        let dep_info_key_arguments = flat_os_string_arguments.clone();
+
         // `filtered_arguments` omits --emit and --out-dir arguments.
         // It's used for invoking rustc with `--emit=dep-info` to get the list of
         // source files for this crate.
@@ -1783,15 +1901,26 @@ where
             .cloned()
             .collect::<Vec<_>>();
 
-        let source_files_and_env_deps = get_source_files_and_env_deps(
-            creator,
-            &self.parsed_args.crate_name,
-            &self.executable,
-            &filtered_arguments,
-            cwd,
-            env_vars,
-            pool,
-        );
+        let source_files_and_hashes_and_env_deps = async {
+            let (source_files, env_deps, dep_info) = get_source_files_and_env_deps(
+                creator,
+                &self.parsed_args.crate_name,
+                &self.executable,
+                &filtered_arguments,
+                cwd,
+                env_vars,
+                pool,
+            )
+            .await?;
+            trace!(
+                "[{}]: hashing {} sources",
+                self.parsed_args.crate_name,
+                source_files.len()
+            );
+            // Hash all the source files
+            let source_hashes = hash_all(&source_files).await?;
+            Ok::<_, Error>((source_files, source_hashes, env_deps, dep_info))
+        };
 
         let outputs = get_compiler_outputs(
             creator,
@@ -1800,9 +1929,6 @@ where
             cwd,
             env_vars,
         );
-
-        let ((source_files, mut env_deps, dep_info_text), mut outputs) =
-            futures::try_join!(source_files_and_env_deps, outputs)?;
 
         let abs_externs = self
             .parsed_args
@@ -1817,6 +1943,105 @@ where
             .iter()
             .map(|s| cwd.join(s))
             .collect::<Vec<_>>();
+
+        let inputs = async {
+            // Hash the contents of the externs listed on the commandline.
+            let extern_hashes = async {
+                trace!(
+                    "[{}]: hashing {} externs",
+                    self.parsed_args.crate_name,
+                    self.parsed_args.externs.len()
+                );
+                hash_all(&abs_externs).await
+            };
+
+            // Hash the contents of the staticlibs listed on the commandline.
+            let staticlib_hashes = async {
+                trace!(
+                    "[{}]: hashing {} staticlibs",
+                    self.parsed_args.crate_name,
+                    self.parsed_args.staticlibs.len()
+                );
+                hash_all_archives(&abs_staticlibs, pool).await
+            };
+
+            // Hash the content of the specified target json file, if any.
+            let target_json_hash = async {
+                let mut target_json_files = Vec::new();
+                if let Some(path) = &self.parsed_args.target_json {
+                    trace!(
+                        "[{}]: hashing target json file {}",
+                        self.parsed_args.crate_name,
+                        path.display()
+                    );
+                    let abs_target_json = cwd.join(path);
+                    target_json_files.push(abs_target_json);
+                }
+
+                hash_all(&target_json_files).await
+            };
+
+            if CacheControl::ForceNoCache == cache_control {
+                Ok((vec![], vec![], vec![]))
+            } else {
+                futures::try_join!(extern_hashes, staticlib_hashes, target_json_hash)
+            }
+        };
+
+        // Find all the source files and hash them, and the outputs, reusing what
+        // earlier runs with the same inputs found if those files are unchanged.
+        let dep_info_key = dep_info_key(
+            &self.compiler_shlibs_digests,
+            &self.version,
+            &dep_info_key_arguments,
+            cwd,
+            env_vars,
+        );
+
+        let (
+            (extern_hashes, staticlib_hashes, target_json_hash),
+            (source_files, source_hashes, mut env_deps, dep_info_text),
+            mut outputs,
+        ) = match (cache_control, remembered_dep_info(&dep_info_key)) {
+            (CacheControl::Default, Some(remembered)) => {
+                let inputs = inputs.await?;
+                if remembered.is_current(&inputs).await {
+                    // Never polled, so neither rustc run happens.
+                    drop(source_files_and_hashes_and_env_deps);
+                    drop(outputs);
+                    trace!(
+                        "[{}]: reusing the dep-info and outputs of earlier runs",
+                        self.parsed_args.crate_name
+                    );
+                    let RememberedDepInfo {
+                        inputs,
+                        source_files,
+                        source_hashes,
+                        env_deps,
+                        dep_info,
+                        outputs,
+                    } = remembered;
+                    (
+                        inputs,
+                        (source_files, source_hashes, env_deps, dep_info),
+                        outputs,
+                    )
+                } else {
+                    let (sources, outputs) =
+                        futures::try_join!(source_files_and_hashes_and_env_deps, outputs)?;
+                    remember_dep_info(dep_info_key, inputs.clone(), &sources, &outputs);
+                    (inputs, sources, outputs)
+                }
+            }
+            (_, _) => {
+                // Nothing to reuse: invoke the compiler and perform all
+                // hashing operations on the files at once.
+                let (inputs, sources, outputs) =
+                    futures::try_join!(inputs, source_files_and_hashes_and_env_deps, outputs)?;
+                remember_dep_info(dep_info_key, inputs.clone(), &sources, &outputs);
+                (inputs, sources, outputs)
+            }
+        };
 
         // If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
         let mut m = Digest::new();
@@ -1844,52 +2069,6 @@ where
             // In this mode, the cache key doesn't matter, so return empty string
             String::new()
         } else {
-            trace!(
-                "[{}]: hashing {} sources",
-                self.parsed_args.crate_name,
-                source_files.len()
-            );
-
-            // Find all the source files and hash them
-            let source_hashes = hash_all(&source_files);
-
-            // Hash the contents of the externs listed on the commandline.
-            trace!(
-                "[{}]: hashing {} externs",
-                self.parsed_args.crate_name,
-                self.parsed_args.externs.len()
-            );
-            let extern_hashes = hash_all(&abs_externs);
-            // Hash the contents of the staticlibs listed on the commandline.
-            trace!(
-                "[{}]: hashing {} staticlibs",
-                self.parsed_args.crate_name,
-                self.parsed_args.staticlibs.len()
-            );
-            let staticlib_hashes = hash_all_archives(&abs_staticlibs, pool);
-
-            // Hash the content of the specified target json file, if any.
-            let mut target_json_files = Vec::new();
-            if let Some(path) = &self.parsed_args.target_json {
-                trace!(
-                    "[{}]: hashing target json file {}",
-                    self.parsed_args.crate_name,
-                    path.display()
-                );
-                let abs_target_json = cwd.join(path);
-                target_json_files.push(abs_target_json);
-            }
-
-            let target_json_hash = hash_all(&target_json_files);
-
-            // Perform all hashing operations on the files.
-            let (source_hashes, extern_hashes, staticlib_hashes, target_json_hash) = futures::try_join!(
-                source_hashes,
-                extern_hashes,
-                staticlib_hashes,
-                target_json_hash
-            )?;
-
             // 3. The full commandline (self.arguments)
             // TODO: there will be full paths here, it would be nice to
             // normalize them so we can get cross-machine cache hits.
@@ -4218,6 +4397,97 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
     }
 
     #[test]
+    fn test_generate_hash_key_reuses_dep_info() {
+        drop(env_logger::try_init());
+        let f = TestFixture::new();
+        for s in ["foo.rs", "bar.rs", "bar.rlib"] {
+            f.touch(s).unwrap();
+        }
+        let hasher = || {
+            Box::new(RustHasher {
+                executable: "rustc".into(),
+                host: "x86-64-unknown-unknown-unknown".to_owned(),
+                version: TEST_RUSTC_VERSION.to_string(),
+                sysroot: f.tempdir.path().join("sysroot"),
+                #[cfg(feature = "dist-client")]
+                target_libdir: f.tempdir.path().join("sysroot/lib/rustlib/fake-target/lib"),
+                compiler_shlibs_digests: vec!["abcd1234".to_owned()],
+                dist_archive: None,
+                #[cfg(feature = "dist-client")]
+                rlib_dep_reader: None,
+                parsed_args: ParsedArguments {
+                    arguments: vec![Argument::Raw("a".into())],
+                    output_dir: "foo/".into(),
+                    externs: vec!["bar.rlib".into()],
+                    crate_link_paths: vec![],
+                    staticlibs: vec![],
+                    crate_name: "foo".into(),
+                    crate_types: CrateTypes {
+                        rlib: true,
+                        staticlib: false,
+                    },
+                    dep_info: None,
+                    emit: ["link".to_string()].into_iter().collect(),
+                    color_mode: ColorMode::Auto,
+                    has_json: false,
+                    profile: None,
+                    gcno: None,
+                    target_json: None,
+                },
+            })
+        };
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle().clone();
+        let creator = new_creator();
+        let storage = Arc::new(MockStorage::new(None, false));
+        let service = SccacheService::mock_with_storage(storage, pool.clone());
+        let key = |env: &str| {
+            hasher()
+                .generate_hash_key(GenerateHashKeyArgs {
+                    cache_control: CacheControl::Default,
+                    creator: &creator,
+                    cwd: f.tempdir.path(),
+                    env_vars: &[(OsString::from("FOO"), OsString::from(env))],
+                    runtime: &pool,
+                    dist_compile: false,
+                    service: &service,
+                })
+                .wait()
+                .unwrap()
+                .0
+                .key
+        };
+
+        let rustc_runs = |key: &dyn Fn() -> String| {
+            mock_dep_info(&creator, &["foo.rs", "bar.rs"]);
+            mock_file_names(&creator, &["foo.rlib"]);
+            let k = key();
+            assert_eq!(creator.lock().unwrap().children.len(), 0);
+            k
+        };
+
+        let first = rustc_runs(&|| key("1"));
+        // Nothing queued: running rustc again would panic.
+        assert_eq!(key("1"), first);
+
+        // A source file changed: rustc runs again, and the key changes.
+        fs::write(f.tempdir.path().join("foo.rs"), b"fn main() {}").unwrap();
+        let edited = rustc_runs(&|| key("1"));
+        assert_ne!(edited, first);
+        assert_eq!(key("1"), edited);
+
+        // So does an extern.
+        fs::write(f.tempdir.path().join("bar.rlib"), b"changed").unwrap();
+        let relinked = rustc_runs(&|| key("1"));
+        assert_ne!(relinked, edited);
+        assert_eq!(key("1"), relinked);
+
+        // And the environment, even a variable the cache key does not use.
+        rustc_runs(&|| key("2"));
+        assert_eq!(key("2"), key("2"));
+    }
+
+    #[test]
     fn test_generate_hash_key_dep_info() {
         let f = TestFixture::new();
         f.touch("foo.rs").unwrap();
@@ -4458,7 +4728,9 @@ foo.rs:
     fn test_hash_env_dep_equal_to_basedir_is_not_unset() {
         let f = TestFixture::new();
         let root = f.tempdir.path().to_owned();
-        let key = |val: OsString| {
+        let key = |val: Option<OsString>| {
+            let env_vars: Vec<(OsString, OsString)> =
+                val.iter().map(|v| ("Y".into(), v.clone())).collect();
             hash_key_with(
                 &f,
                 &[
@@ -4472,13 +4744,13 @@ foo.rs:
                     "--crate-type",
                     "lib",
                 ],
-                &[],
-                &[("Y", val)],
+                &env_vars,
+                &[("Y", val.unwrap_or_default())],
                 nothing,
                 MockStorage::new(None, false).with_basedirs(vec![basedir(&root)]),
             )
         };
-        assert_ne!(key("".into()), key(root.clone().into()));
+        assert_ne!(key(None), key(Some(root.clone().into())));
     }
 
     #[test]
