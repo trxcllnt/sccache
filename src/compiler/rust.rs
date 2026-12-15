@@ -42,7 +42,7 @@ use crate::{
     mock_command::{CommandCreatorSync, RunCommand},
     util::{
         Digest, HashToDigest, OsStrExt, bytes_to_str, fmt_duration_as_secs, hash_all,
-        hash_all_archives, run_input_output, strip_basedirs_from_arg,
+        hash_all_archives, hash_all_externs, run_input_output, strip_basedirs_from_arg,
     },
 };
 use async_trait::async_trait;
@@ -1952,7 +1952,7 @@ where
                     self.parsed_args.crate_name,
                     self.parsed_args.externs.len()
                 );
-                hash_all(&abs_externs).await
+                hash_all_externs(&abs_externs, pool).await
             };
 
             // Hash the contents of the staticlibs listed on the commandline.

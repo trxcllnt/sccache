@@ -240,6 +240,7 @@ cc = "1.14"
 chrono = "0.4.42"
 filetime = "0.2"
 pastey = "0.2"
+object = { version = "0.37", features = ["write"] }
 predicates = "=3.1.0"
 serial_test = "3.1"
 temp-env = "0.3.6"
