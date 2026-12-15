@@ -249,6 +249,70 @@ fn test_msvc_responsefile(client: &SccacheClient, compiler: &Compiler, tempdir: 
     fs::remove_file(&out_file).unwrap();
 }
 
+fn test_msvc_show_includes(client: &SccacheClient, compiler: &Compiler, tempdir: &Path) {
+    let Compiler {
+        name,
+        exe,
+        env_vars,
+    } = compiler;
+
+    client.zero_stats();
+
+    let dirs = [
+        tempdir.join("show_includes_a"),
+        tempdir.join("show_includes_b"),
+    ];
+    for dir in &dirs {
+        fs::create_dir_all(dir.join("inc")).unwrap();
+        write_source(dir, "inc/header.h", "#pragma once\nint f(void);\n");
+        write_source(
+            dir,
+            "src.c",
+            "#include \"header.h\"\nint g(void) { return f(); }\n",
+        );
+    }
+
+    let header = |dir: &Path| {
+        dir.join("inc")
+            .join("header.h")
+            .display()
+            .to_string()
+            .to_lowercase()
+    };
+
+    for (i, dir) in dirs.iter().enumerate() {
+        let inc_dir = dir.join("inc");
+        let args = compile_cmdline(
+            name,
+            exe,
+            "src.c",
+            "src.obj",
+            vec_from!(
+                OsString,
+                "/showIncludes",
+                format!("/I{}", inc_dir.display())
+            ),
+        );
+        let output = client
+            .cmd()
+            .args(&args)
+            .current_dir(dir)
+            .envs(env_vars.clone())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
+        assert!(stdout.contains(&header(dir)), "{stdout}");
+        if i == 1 {
+            assert!(!stdout.contains(&header(&dirs[0])), "{stdout}");
+        }
+    }
+
+    let stats = client.stats().unwrap();
+    assert_eq!(0, stats.cache_hits.all());
+    assert_eq!(2, stats.cache_misses.all());
+}
+
 fn test_gcc_mp_werror(client: &SccacheClient, compiler: &Compiler, tempdir: &Path) {
     let Compiler {
         name,
@@ -653,6 +717,7 @@ pub fn run_sccache_command_tests(client: &SccacheClient, compiler: &Compiler, te
     if matches!(compiler.name, "cl") {
         test_msvc_deps(client, compiler, tempdir);
         test_msvc_responsefile(client, compiler, tempdir);
+        test_msvc_show_includes(client, compiler, tempdir);
     }
     if matches!(compiler.name, "gcc" | "nvc" | "nvc++") {
         test_gcc_mp_werror(client, compiler, tempdir);
