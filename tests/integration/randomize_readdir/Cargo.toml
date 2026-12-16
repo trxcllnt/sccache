@@ -14,3 +14,4 @@ simplelog = "0.12"
 crate-type = ["cdylib"]
 
 [lints]
+workspace = true
