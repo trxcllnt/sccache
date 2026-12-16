@@ -108,7 +108,9 @@ fn parse_size(val: &str) -> Option<u64> {
     } else {
         val
     };
-    u64::from_str(val).ok().map(|size| size * multiplier)
+    u64::from_str(val)
+        .ok()
+        .and_then(|size| size.checked_mul(multiplier))
 }
 
 pub struct DeserializeBool {
@@ -363,7 +365,7 @@ where
         where
             E: de::Error,
         {
-            parse_size(value).ok_or_else(|| E::custom(format!("Invalid size value: {value}")))
+            parse_size(value).ok_or_else(|| E::custom(format!("Invalid size value: '{value}'")))
         }
 
         fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E>
@@ -746,6 +748,9 @@ mod test {
         assert_eq!(Some(10 * 1024 * 1024), parse_size("10M"));
         assert_eq!(Some(TEN_GIGS), parse_size("10G"));
         assert_eq!(Some(1024 * TEN_GIGS), parse_size("10T"));
+        assert_eq!(Some(u64::MAX), parse_size("18446744073709551615"));
+        assert_eq!(None, parse_size("18446744073709551615K"));
+        assert_eq!(None, parse_size("16777216T"));
     }
 
     #[test]

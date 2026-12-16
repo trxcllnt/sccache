@@ -1536,6 +1536,31 @@ mod test {
     }
 
     #[test]
+    fn test_env_disk_cache_size() {
+        let config =
+            Config::from_vars([("SCCACHE_CACHE_SIZE", "2G")]).expect("SCCACHE_CACHE_SIZE is set");
+        assert_eq!(
+            config.cache.configs["disk"],
+            Disk {
+                size: 2 * 1024 * 1024 * 1024,
+                ..Default::default()
+            }
+            .into()
+        );
+    }
+
+    #[test]
+    fn test_env_disk_cache_size_invalid() {
+        for value in ["20GB", "1.5G", "10 G", "G", "16777216T"] {
+            let error = Config::from_vars([("SCCACHE_CACHE_SIZE", value)]).expect_err(value);
+            assert_eq!(
+                format!("SCCACHE_CACHE_DISK_SIZE: Invalid size value: '{value}'"),
+                error.to_string(),
+            );
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn non_utf8_env_var_fails() {
         use std::os::unix::ffi::OsStrExt;
