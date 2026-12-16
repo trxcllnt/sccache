@@ -58,8 +58,7 @@ impl CargoTest {
         cmd.current_dir(tests_dir().join("test-crate"))
             .env_remove("CARGO_BUILD_TARGET")
             .env("CARGO_TARGET_DIR", self.tempdir.path().join("cargo"))
-            // Explicitly disable incremental compilation because sccache is unable to cache it at
-            // the time of writing.
+            // Explicitly disable incremental compilation, which sccache doesn't cache by default.
             .env("CARGO_INCREMENTAL", "0")
             .env("TEST_ENV_VAR", "1");
         if let Some(rustflags) = &self.rustflags {
@@ -871,35 +870,60 @@ fn test_rust_cargo_basedirs_other_checkout() -> Result<()> {
     Ok(())
 }
 
+/// Test that without `SCCACHE_ALLOW_INCREMENTAL`, enabling cargo's incremental
+/// compilation still makes sccache refuse to run.
+#[test]
+fn test_rust_cargo_incremental_refused_by_default() -> Result<()> {
+    let test_info = CargoTest::new();
+    // Clean before setting the env var below: the refusal fires on any rustc
+    // invocation, including the `rustc -vV` probe `cargo clean` makes.
+    test_info.clean()?;
+
+    test_info
+        .cargo()
+        .args(["build", "--color=never"])
+        .env("CARGO_INCREMENTAL", "1")
+        // Explicitly off, so the default is still tested on a machine that opted
+        // in globally (`.env_remove` cannot undo cargo's `[env]` table).
+        .env("SCCACHE_ALLOW_INCREMENTAL", "0")
+        .assert()
+        .try_stderr(predicates::str::contains("incremental compilation is prohibited").from_utf8())?
+        .try_failure()?;
+
+    Ok(())
+}
+
+/// Builds with `CARGO_INCREMENTAL=1` twice, each from a clean target, and returns whether
+/// rustc left an incremental session for the workspace lib after each build.
+fn build_incremental_twice(test_info: &CargoTest, allow: &str) -> Result<[bool; 2]> {
+    let incremental_dir = test_info.tempdir.path().join("cargo/debug/incremental");
+    let mut sessions = [false; 2];
+    for session in &mut sessions {
+        test_info.clean()?;
+        test_info
+            .cargo()
+            .args(["build", "--color=never"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env("SCCACHE_ALLOW_INCREMENTAL", allow)
+            .assert()
+            .try_success()?;
+        *session = std::fs::read_dir(&incremental_dir).is_ok_and(|dir| {
+            dir.filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with("mylib"))
+        });
+    }
+    Ok(sessions)
+}
+
 /// Test that with `SCCACHE_ALLOW_INCREMENTAL` an incremental build succeeds and
 /// splits per invocation: the workspace crates cargo hands `-C incremental=`
 /// bypass the cache, while its registry dependencies keep hitting it.
 #[test]
 fn test_rust_cargo_incremental_allowed_deps_cached() -> Result<()> {
     let test_info = CargoTest::new();
-    let tempdir = test_info.tempdir.path();
-
-    // Two incremental builds, each from a clean target.
-    for _ in 0..2 {
-        test_info.clean()?;
-        test_info
-            .cargo()
-            .args(["build", "--color=never"])
-            .env("CARGO_INCREMENTAL", "1")
-            .env("SCCACHE_ALLOW_INCREMENTAL", "1")
-            .assert()
-            .try_success()?;
-    }
 
     // The workspace lib really went through rustc's incremental machinery.
-    let incremental_dir = tempdir.join("cargo/debug/incremental");
-    let has_mylib_session = std::fs::read_dir(&incremental_dir)?
-        .filter_map(|e| e.ok())
-        .any(|e| e.file_name().to_string_lossy().starts_with("mylib"));
-    assert!(
-        has_mylib_session,
-        "expected an incremental session dir for `mylib` in {incremental_dir:?}"
-    );
+    assert_eq!(build_incremental_twice(&test_info, "1")?, [true, true]);
 
     test_info
         .show_stats()?
@@ -914,6 +938,35 @@ fn test_rust_cargo_incremental_allowed_deps_cached() -> Result<()> {
         // The workspace lib bypassed the cache in both builds. `mybin` is rejected
         // on `--crate-type bin` first, which cargo passes ahead of the flag.
         .try_stdout(predicates::str::contains(r#""incremental":2"#).from_utf8())?
+        .try_success()?;
+
+    Ok(())
+}
+
+/// Test that with `SCCACHE_ALLOW_INCREMENTAL=cache` the workspace crates cargo hands
+/// `-C incremental=` are cached too.
+#[test]
+fn test_rust_cargo_incremental_cached() -> Result<()> {
+    let test_info = CargoTest::new();
+
+    // Only the first build ran rustc on the workspace lib; the second hit the cache.
+    assert_eq!(build_incremental_twice(&test_info, "cache")?, [true, false]);
+
+    test_info
+        .show_stats()?
+        // itoa and mylib: a miss each in the first build, a hit each in the second.
+        .try_stdout(predicates::str::contains(r#""cache_hits":{"counts":{"Rust":2}"#).from_utf8())?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_misses":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_stdout(
+            predicates::str::contains(r#""incremental":"#)
+                .not()
+                .from_utf8(),
+        )?
         .try_success()?;
 
     Ok(())

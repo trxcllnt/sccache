@@ -1106,8 +1106,10 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         } => {
             trace!("Command::Compile {{ {exe:?}, {cmdline:?}, {cwd:?} }}");
             let config = ClientConfig::load()?;
-            // With the opt-in, `-C incremental=` compiles are left uncached (CannotCache).
-            let allow_incremental = env::var("SCCACHE_ALLOW_INCREMENTAL").as_deref() == Ok("1");
+            // With the opt-in, `-C incremental=` compiles are left uncached (CannotCache),
+            // or cached with `cache`.
+            let allow_incremental =
+                env::var("SCCACHE_ALLOW_INCREMENTAL").is_ok_and(|v| v == "1" || v == "cache");
             let incr_env_strs = ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"];
             incr_env_strs
                 .iter()
@@ -1116,7 +1118,8 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                         println!(
                             "sccache: incremental compilation is prohibited: Unset {incr_str} to \
                              continue, or set SCCACHE_ALLOW_INCREMENTAL=1 to keep caching \
-                             the non-incremental parts of the build.",
+                             the non-incremental parts of the build, or \
+                             SCCACHE_ALLOW_INCREMENTAL=cache to cache incremental crates too.",
                         );
                         std::process::exit(1);
                     }
