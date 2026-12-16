@@ -518,8 +518,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa51bf3329e243b4ceebb25fddaa797b3e2d225c733b215548ffd1fa99294d5d"
 dependencies = [
  "fastrand 2.5.0",
- "gloo-timers",
- "tokio",
 ]
 
 [[package]]
@@ -3456,17 +3454,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "opendal-layer-retry"
-version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e94db301964a25366090484d61e6da16d5979cc8faf02c3e12210dc74fafed38"
-dependencies = [
- "backon",
- "log",
- "opendal-core",
-]
-
-[[package]]
 name = "opendal-layer-timeout"
 version = "0.58.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4873,7 +4860,6 @@ dependencies = [
  "opendal",
  "opendal-http-transport-reqwest",
  "opendal-layer-logging",
- "opendal-layer-retry",
  "opendal-layer-timeout",
  "pastey",
  "predicates",
