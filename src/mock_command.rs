@@ -193,25 +193,22 @@ impl CommandChild for Child {
         let Child {
             mut inner,
             start,
-            token,
+            mut token,
         } = self;
-        inner.wait().await.map(|status| {
-            drop(token);
-            (status, start.elapsed())
-        })
+        let ret = inner.wait().await;
+        token.record_exit(ret.as_ref().ok());
+        ret.map(|status| (status, start.elapsed()))
     }
 
     async fn wait_with_output(self) -> io::Result<(ProcessOutput, Duration)> {
         let Child {
             inner,
             start,
-            token,
+            mut token,
         } = self;
-        inner.wait_with_output().await.map(|out| {
-            drop(token);
-            let out: ProcessOutput = out.into();
-            (out, start.elapsed())
-        })
+        let ret = inner.wait_with_output().await;
+        token.record_exit(ret.as_ref().ok().map(|o| &o.status));
+        ret.map(|out| (Into::<ProcessOutput>::into(out), start.elapsed()))
     }
 }
 
@@ -332,10 +329,13 @@ impl RunCommand for AsyncCommand {
     }
     async fn spawn(&mut self) -> Result<Child> {
         let mut inner = self.inner.take().unwrap();
+        // The token rate-limits our children, independently of sharing the pool.
+        let mut token = self.jobserver.acquire().await?;
         // If the build that asked for this compile named its jobserver by
         // path, the child keeps it and opens it the way it would have without
         // sccache, so it stays within that build's (or a system-wide) limit
         // instead of getting our private pool.
+        let mut shared = false;
         if !(self.share_jobserver && names_fifo_jobserver(&inner)) {
             inner.env_remove("MAKEFLAGS");
             inner.env_remove("MFLAGS");
@@ -347,20 +347,20 @@ impl RunCommand for AsyncCommand {
             // probes and C/C++ compilers all ignore it -- so the default is
             // not to share, and the callers that spawn `rustc` ask for it.
             if self.share_jobserver {
-                self.jobserver.configure(&mut inner);
+                token.configure(&mut inner);
+                shared = true;
             }
         }
 
-        // The token is acquired either way: it rate-limits how many children
-        // *we* run, which is separate from whether the child can acquire
-        // tokens of its own.
-        let token = self.jobserver.acquire().await?;
         let start = Instant::now();
         let mut inner = tokio::process::Command::from(inner);
         let child = inner
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("failed to spawn {inner:?}"))?;
+        if shared {
+            token.mark_shared();
+        }
 
         Ok(Child {
             inner: child,
@@ -942,8 +942,7 @@ impl From<ExitStatus> for ProcessStatus {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::jobserver::Client;
-    use crate::test::utils::*;
+    use crate::{jobserver::Client, test::utils::*, util};
     use std::ffi::OsStr;
     use std::io;
     use std::process::ExitStatus;
@@ -1196,5 +1195,86 @@ mod test {
             ("CARGO_MAKEFLAGS", "--jobserver-auth=3,4"),
             ("MAKEFLAGS", "--jobserver-auth=fifo:/dev/x"),
         ]));
+    }
+
+    #[cfg(target_os = "linux")]
+    const LEAK_TOKEN_AND_SIGKILL: &str = r#"a=${CARGO_MAKEFLAGS##*--jobserver-auth=}; [ "$(head -c1 /proc/self/fd/${a%,*} | wc -c)" -eq 1 ] && kill -9 $$"#;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn killed_child_does_not_leak_jobserver_tokens() {
+        use std::os::unix::process::ExitStatusExt;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        util::block_on(&runtime, async {
+            let client = Client::new_num(2);
+            let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+            let mut cmd = creator.new_command("/bin/sh");
+            cmd.args(&["-c", LEAK_TOKEN_AND_SIGKILL]);
+            cmd.share_jobserver();
+            let timeout = std::time::Duration::from_secs(10);
+            let child = async { cmd.spawn().await.unwrap().wait().await.unwrap() };
+            let (status, _) = tokio::time::timeout(timeout, child)
+                .await
+                .expect("the child never got a token");
+            assert_eq!(status.signal(), Some(9));
+            let both = async { (client.acquire().await, client.acquire().await) };
+            let (a, b) = tokio::time::timeout(timeout, both)
+                .await
+                .expect("the killed child's token was never replaced");
+            a.unwrap();
+            b.unwrap();
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn replaced_pool_keeps_the_child_limit() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        util::block_on(&runtime, async {
+            let client = Client::new_num(3);
+            let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+            let mut hold = creator.new_command("/bin/sh");
+            hold.args(&["-c", "sleep 30"]);
+            let hold = hold.spawn().await.unwrap();
+            let mut victim = creator.new_command("/bin/sh");
+            victim.args(&["-c", LEAK_TOKEN_AND_SIGKILL]);
+            victim.share_jobserver();
+            let timeout = std::time::Duration::from_secs(10);
+            let victim = async { victim.spawn().await.unwrap().wait().await.unwrap() };
+            tokio::time::timeout(timeout, victim).await.unwrap();
+            let free = async { (client.acquire().await, client.acquire().await) };
+            let (a, b) = tokio::time::timeout(timeout, free).await.unwrap();
+            let _held = (a.unwrap(), b.unwrap());
+            let over =
+                tokio::time::timeout(std::time::Duration::from_millis(200), client.acquire());
+            assert!(
+                over.await.is_err(),
+                "a fresh pool ignored the running child"
+            );
+            drop(hold);
+            tokio::time::timeout(timeout, client.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn failed_spawn_does_not_retire_jobserver_pool() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        util::block_on(&runtime, async {
+            let client = Client::new_num(1);
+            let pool_replaced = client.watch_pool();
+            let mut creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+            let tempdir = tempfile::tempdir().unwrap();
+            let mut cmd = creator.new_command(tempdir.path().join("no-such-binary"));
+            cmd.share_jobserver();
+            assert!(cmd.spawn().await.is_err());
+            assert!(
+                !pool_replaced(),
+                "a failed spawn should not retire the jobserver pool"
+            );
+            client.acquire().await.unwrap();
+        });
     }
 }
