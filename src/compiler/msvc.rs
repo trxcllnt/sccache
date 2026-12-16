@@ -27,8 +27,8 @@ use crate::{
     errors::*,
     mock_command::{CommandCreatorSync, RunCommand},
     util::{
-        OsStrExt, bytes_to_str, env_var_name_matches, os_str_to_str, path_to_bytes, path_to_str,
-        run_input_output, run_input_output_timed,
+        OsStrExt, bytes_to_str, env_var_name_matches, path_to_bytes, path_to_str, run_input_output,
+        run_input_output_timed,
     },
 };
 use async_trait::async_trait;
@@ -538,7 +538,7 @@ fn cl_env_args(
     else {
         return Ok(Vec::new());
     };
-    let Ok(value) = os_str_to_str(value) else {
+    let Some(value) = value.to_str() else {
         let error_message = match name {
             "CL" => "non-utf8 CL environment variable value",
             "_CL_" => "non-utf8 _CL_ environment variable value",
