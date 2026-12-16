@@ -3590,7 +3590,6 @@ mod test {
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_find_time_macros_large_file_match_overlap_multiple_pages_tiny() {
-        drop(env_logger::try_init());
         let mut buf = vec![0; HASH_BUFFER_SIZE * 3];
         // Make the patterns overlap buffer chunks twice to make sure we account for this
         let start = HASH_BUFFER_SIZE - MAX_TIME_MACRO_HAYSTACK_LEN / 2;

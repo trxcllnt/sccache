@@ -676,8 +676,6 @@ mod test {
 
     #[test]
     fn config_from_vars() -> Result<()> {
-        drop(env_logger::try_init());
-
         #[cfg(not(target_os = "windows"))]
         let (basedirs, dirs_delim) = { (["/home/user/project", "/home/user/workspace"], ":") };
         #[cfg(target_os = "windows")]
@@ -851,8 +849,6 @@ mod test {
 
     #[test]
     fn config_from_toml() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_toml(
             r#"
             server_startup_timeout_ms = 10000
@@ -1123,8 +1119,6 @@ mod test {
 
     #[test]
     fn config_from_json() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_json(
             r#"{
                 "server_startup_timeout_ms": 5000,
@@ -1187,8 +1181,6 @@ mod test {
 
     #[test]
     fn config_from_vars_aliases() -> Result<()> {
-        drop(env_logger::try_init());
-
         let mut config = Config {
             cache: vec![
                 GCS {
@@ -1288,8 +1280,6 @@ mod test {
 
     #[test]
     fn config_from_toml_aliases() -> Result<()> {
-        drop(env_logger::try_init());
-
         let mut config = Config {
             cache: vec![
                 GCS {
@@ -1399,8 +1389,6 @@ mod test {
 
     #[test]
     fn configs_can_be_added() -> Result<()> {
-        drop(env_logger::try_init());
-
         let mut a = Config {
             cache: Caches {
                 skip_check: false,
@@ -1427,8 +1415,6 @@ mod test {
 
     #[test]
     fn env_config_overrides_file_config() -> Result<()> {
-        drop(env_logger::try_init());
-
         let mut file_conf = Config {
             cache: vec![
                 Disk {
@@ -1503,8 +1489,6 @@ mod test {
 
     #[test]
     fn config_file_from_path_or_sccache_conf() -> Result<()> {
-        drop(env_logger::try_init());
-
         let dir = tempfile::tempdir()?;
         let conf_path = dir.path().join("conf.toml");
         let explicit_path = dir.path().join("explicit.toml");
@@ -1577,8 +1561,6 @@ mod test {
 
     #[test]
     fn merge_switches_tagged_variant() -> Result<()> {
-        drop(env_logger::try_init());
-
         let file_conf = Config::from_toml(
             r#"
             [dist.auth]
@@ -1608,8 +1590,6 @@ mod test {
 
     #[test]
     fn merge_env_equal_to_default_keeps_file_value() -> Result<()> {
-        drop(env_logger::try_init());
-
         let file_conf = Config::from_toml("server_startup_timeout_ms = 5000")?;
         // The merge only applies what differs from Default, and 10000 is the default
         let env_conf = Config::from_vars([("SCCACHE_SERVER_STARTUP_TIMEOUT_MS", "10000")])?;
@@ -1621,8 +1601,6 @@ mod test {
 
     #[test]
     fn merge_chain_error_names_env_var() -> Result<()> {
-        drop(env_logger::try_init());
-
         let file_conf = Config::from_toml(
             r#"
             [cache.custom]
@@ -1645,8 +1623,6 @@ mod test {
 
     #[test]
     fn merge_fails_on_conflicting_cache_types() -> Result<()> {
-        drop(env_logger::try_init());
-
         let file_conf = Config::from_toml(
             r#"
             [cache.custom]
@@ -1669,8 +1645,6 @@ mod test {
 
     #[test]
     fn skip_cache_check_from_env() -> Result<()> {
-        drop(env_logger::try_init());
-
         const ENV_VAR: &str = "SCCACHE_SKIP_CACHE_CHECK";
 
         // skip_check defaults to false
@@ -1703,8 +1677,6 @@ mod test {
 
     #[test]
     fn numeric_bools_from_env() -> Result<()> {
-        drop(env_logger::try_init());
-
         // serde_env passes "1" and "0" on as integers, also inside the tagged `Cache` enum
         let config = Config::from_vars([
             ("SCCACHE_BUCKET", "bucket"),
@@ -1736,8 +1708,6 @@ mod test {
 
     #[test]
     fn dist_auth_token_from_vars() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_vars([
             ("SCCACHE_DIST_AUTH_TYPE", "token"),
             ("SCCACHE_DIST_AUTH_TOKEN", "secrettoken"),
@@ -1755,8 +1725,6 @@ mod test {
 
     #[test]
     fn dist_auth_token_from_toml() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_toml(
             r#"
             [dist.auth]
@@ -1777,8 +1745,6 @@ mod test {
 
     #[test]
     fn dist_auth_oauth2_implicit_from_vars() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_vars([
             ("SCCACHE_DIST_AUTH_TYPE", "oauth2_implicit"),
             ("SCCACHE_DIST_AUTH_CLIENT_ID", "client_id"),
@@ -1798,8 +1764,6 @@ mod test {
 
     #[test]
     fn dist_auth_oauth2_implicit_from_toml() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_toml(
             r#"
             [dist.auth]
@@ -1822,8 +1786,6 @@ mod test {
 
     #[test]
     fn dist_auth_oauth2_code_grant_pkce_from_vars() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_vars([
             ("SCCACHE_DIST_AUTH_TYPE", "oauth2_code_grant_pkce"),
             ("SCCACHE_DIST_AUTH_CLIENT_ID", "client_id"),
@@ -1845,8 +1807,6 @@ mod test {
 
     #[test]
     fn dist_auth_oauth2_code_grant_pkce_from_toml() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_toml(
             r#"
             [dist.auth]
@@ -1871,8 +1831,6 @@ mod test {
 
     #[test]
     fn human_units_parse() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_toml(
             r#"
             [cache.disk]
@@ -1907,8 +1865,6 @@ mod test {
 
     #[test]
     fn cache_mode_config_from_env() {
-        drop(env_logger::try_init());
-
         struct CacheEnvCheckInfo {
             env_var_value: Option<String>,
             expected_cache_mode: Option<CacheMode>,
@@ -1988,8 +1944,6 @@ mod test {
         #[test]
         #[cfg(target_os = "windows")]
         fn config_basedirs_overrides() -> Result<()> {
-            drop(env_logger::try_init());
-
             // Test that env variable takes precedence over file config
             let env_conf = Config {
                 basedirs: ["C:/env/basedir"].into(),
@@ -2043,8 +1997,6 @@ mod test {
         #[test]
         #[cfg(not(target_os = "windows"))]
         fn config_basedirs_overrides() -> Result<()> {
-            drop(env_logger::try_init());
-
             // Test that env variable takes precedence over file config
             let env_conf = Config {
                 basedirs: ["/env/basedir"].into(),
@@ -2098,8 +2050,6 @@ mod test {
         #[test]
         #[cfg(not(target_os = "windows"))]
         fn deserialize_basedirs() -> Result<()> {
-            drop(env_logger::try_init());
-
             // Test array of paths
             let config = Config::from_toml(
                 r#"
@@ -2119,8 +2069,6 @@ mod test {
 
         #[test]
         fn deserialize_basedirs_missing() -> Result<()> {
-            drop(env_logger::try_init());
-
             // Test no basedirs specified (should default to empty vec)
             let config = Config::from_toml(
                 r#"
@@ -2136,7 +2084,6 @@ mod test {
         #[test]
         #[cfg(target_os = "windows")]
         fn env_basedirs_single() -> Result<()> {
-            drop(env_logger::try_init());
             let config = Config::from_vars([("SCCACHE_BASEDIRS", "C:/home/user/project")])?;
             assert_eq!(config.basedirs, vec![b"c:/home/user/project/".to_vec()]);
             Ok(())
@@ -2145,7 +2092,6 @@ mod test {
         #[test]
         #[cfg(not(target_os = "windows"))]
         fn env_basedirs_single() -> Result<()> {
-            drop(env_logger::try_init());
             let config = Config::from_vars([("SCCACHE_BASEDIRS", "/home/user/project")])?;
             assert_eq!(config.basedirs, vec![b"/home/user/project/".to_vec()]);
             Ok(())
@@ -2154,7 +2100,6 @@ mod test {
         #[test]
         #[cfg(target_os = "windows")]
         fn env_basedirs_multiple() -> Result<()> {
-            drop(env_logger::try_init());
             let config = Config::from_vars([(
                 "SCCACHE_BASEDIRS",
                 "C:/home/user/project;C:/home/user/workspace",
@@ -2174,7 +2119,6 @@ mod test {
         #[test]
         #[cfg(not(target_os = "windows"))]
         fn env_basedirs_multiple() -> Result<()> {
-            drop(env_logger::try_init());
             let config = Config::from_vars([(
                 "SCCACHE_BASEDIRS",
                 "/home/user/project:/home/user/workspace",
@@ -2194,7 +2138,6 @@ mod test {
         #[test]
         #[cfg(target_os = "windows")]
         fn env_basedirs_with_spaces() -> Result<()> {
-            drop(env_logger::try_init());
             // Test that spaces around paths are not trimmed
             // The lead to trailing spaces are preserved and server fails to start
             Config::from_vars([(
@@ -2209,7 +2152,6 @@ mod test {
         #[test]
         #[cfg(not(target_os = "windows"))]
         fn env_basedirs_with_spaces() -> Result<()> {
-            drop(env_logger::try_init());
             // Test that spaces around paths are not trimmed
             // The lead to trailing spaces are preserved and server fails to start
             Config::from_vars([(
@@ -2224,7 +2166,6 @@ mod test {
         #[test]
         #[cfg(target_os = "windows")]
         fn env_basedirs_empty_entries() -> Result<()> {
-            drop(env_logger::try_init());
             // Test that empty entries are filtered out
             let config = Config::from_vars([(
                 "SCCACHE_BASEDIRS",
@@ -2245,7 +2186,6 @@ mod test {
         #[test]
         #[cfg(not(target_os = "windows"))]
         fn env_basedirs_empty_entries() -> Result<()> {
-            drop(env_logger::try_init());
             // Test that empty entries are filtered out
             let config = Config::from_vars([(
                 "SCCACHE_BASEDIRS",
@@ -2265,7 +2205,6 @@ mod test {
 
         #[test]
         fn env_basedirs_not_set() -> Result<()> {
-            drop(env_logger::try_init());
             assert!(Config::from_vars([("", ""); 0])?.basedirs.is_empty());
             Ok(())
         }
@@ -2281,8 +2220,6 @@ mod test {
             #[cfg(not(target_os = "windows"))]
             fn config_normalizes_and_strips() -> Result<()> {
                 // Test that Config normalizes basedirs and strip_basedirs uses them correctly
-                drop(env_logger::try_init());
-
                 let config = Config::from_vars([("SCCACHE_BASEDIRS", "/home/user/project")])?;
 
                 // Verify config normalized the basedir with trailing slash
@@ -2304,8 +2241,6 @@ mod test {
             #[cfg(not(target_os = "windows"))]
             fn normalized_path_with_double_slashes() -> Result<()> {
                 // Test that Config normalizes paths with double slashes
-                drop(env_logger::try_init());
-
                 let config = Config::from_vars([("SCCACHE_BASEDIRS", "/home//user///project/")])?;
 
                 // Config should normalize to single slashes with one trailing slash
@@ -2323,8 +2258,6 @@ mod test {
             #[cfg(target_os = "windows")]
             fn windows_path_normalization() -> Result<()> {
                 // Test that Config normalizes Windows paths correctly
-                drop(env_logger::try_init());
-
                 let config = Config::from_vars([("SCCACHE_BASEDIRS", r"C:\Users\Test\Project")])?;
 
                 // Should be normalized to lowercase with forward slashes
@@ -2342,8 +2275,6 @@ mod test {
             #[cfg(not(target_os = "windows"))]
             fn cow_borrowed_when_no_match() -> Result<()> {
                 // Test that strip_basedirs returns Cow::Borrowed when no stripping occurs
-                drop(env_logger::try_init());
-
                 let config = Config::from_vars([("SCCACHE_BASEDIRS", "/home/user/project")])?;
 
                 // Input doesn't contain the basedir
@@ -2361,8 +2292,6 @@ mod test {
             #[cfg(not(target_os = "windows"))]
             fn cow_borrowed_when_empty_basedirs() -> Result<()> {
                 // Test that strip_basedirs returns Cow::Borrowed when basedirs is empty
-                drop(env_logger::try_init());
-
                 let config = Config::from_vars([("", ""); 0])?;
 
                 assert!(config.basedirs.is_empty());
@@ -2381,8 +2310,6 @@ mod test {
             #[cfg(not(target_os = "windows"))]
             fn multiple_basedirs_longest_match() -> Result<()> {
                 // Test that strip_basedirs prefers longest match with normalized basedirs
-                drop(env_logger::try_init());
-
                 let config =
                     Config::from_vars([("SCCACHE_BASEDIRS", "/home/user:/home/user/project")])?;
 
@@ -2407,8 +2334,6 @@ mod test {
             #[cfg(not(target_os = "windows"))]
             fn paths_with_dots_normalized() -> Result<()> {
                 // Test that paths with . and .. are normalized correctly
-                drop(env_logger::try_init());
-
                 let config =
                     Config::from_vars([("SCCACHE_BASEDIRS", "/home/user/./project/../project")])?;
 
@@ -2428,8 +2353,6 @@ mod test {
             #[cfg(target_os = "windows")]
             fn windows_mixed_slashes() -> Result<()> {
                 // Test Windows path with mixed slashes in preprocessor output
-                drop(env_logger::try_init());
-
                 let config = Config::from_vars([("SCCACHE_BASEDIRS", r"C:\Users\test\project")])?;
 
                 assert_eq!(config.basedirs, vec![b"c:/users/test/project/".to_vec()]);
@@ -2450,8 +2373,6 @@ mod test {
             #[cfg(not(target_os = "windows"))]
             fn env_variable_to_strip() -> Result<()> {
                 // Test full flow: SCCACHE_BASEDIRS env var -> Config -> strip_basedirs
-                drop(env_logger::try_init());
-
                 let config =
                     Config::from_vars([("SCCACHE_BASEDIRS", "/home/user/project:/tmp/build")])?;
 
@@ -2482,8 +2403,6 @@ mod test {
 
         #[test]
         fn config_from_env() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_CLIENT_SIDE_MODE", "true"),
                 ("SCCACHE_BUCKET", "my-bucket"),
@@ -2518,8 +2437,6 @@ mod test {
 
         #[test]
         fn config_from_env_custom_name() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_CACHE_CUSTOM_S3_CACHE_TYPE", "s3"),
                 ("SCCACHE_CACHE_CUSTOM_S3_CACHE_BUCKET", "my-bucket"),
@@ -2551,8 +2468,6 @@ mod test {
 
         #[test]
         fn no_credentials_conflict() -> Result<()> {
-            drop(env_logger::try_init());
-
             let err_str = temp_env::with_vars(
                 [
                     ("AWS_ACCESS_KEY_ID", Some("aws-access-key-id")),
@@ -2578,8 +2493,6 @@ mod test {
 
         #[test]
         fn no_credentials_invalid() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config =
                 temp_env::with_vars_unset(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"], || {
                     Config::from_vars([
@@ -2599,8 +2512,6 @@ mod test {
 
         #[test]
         fn no_credentials_valid_true() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config =
                 temp_env::with_vars_unset(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"], || {
                     Config::from_vars([
@@ -2627,8 +2538,6 @@ mod test {
 
         #[test]
         fn no_credentials_valid_false() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_S3_NO_CREDENTIALS", "false"),
                 ("SCCACHE_BUCKET", "my-bucket"),
@@ -2652,8 +2561,6 @@ mod test {
 
         #[test]
         fn sse_kms_from_env() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_BUCKET", "my-bucket"),
                 ("SCCACHE_S3_SERVER_SIDE_ENCRYPTION_AWS_KMS", "true"),
@@ -2689,8 +2596,6 @@ mod test {
 
         #[test]
         fn entra_storage_account_enables() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_AZURE_RW_MODE", "READ_WRITE"),
                 ("SCCACHE_AZURE_BLOB_CONTAINER", "my-container"),
@@ -2717,8 +2622,6 @@ mod test {
 
         #[test]
         fn entra_endpoint_enables() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_AZURE_BLOB_CONTAINER", "my-container"),
                 (
@@ -2747,8 +2650,6 @@ mod test {
 
         #[test]
         fn connection_string_still_works() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_AZURE_BLOB_CONTAINER", "my-container"),
                 ("SCCACHE_AZURE_CONNECTION_STRING", "some-connection-string"),
@@ -2774,8 +2675,6 @@ mod test {
 
         #[test]
         fn conflicting_auth_sources() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_AZURE_BLOB_CONTAINER", "my-container"),
                 ("SCCACHE_AZURE_CONNECTION_STRING", "some-connection-string"),
@@ -2790,8 +2689,6 @@ mod test {
 
         #[test]
         fn conflicting_connection_string_and_endpoint() -> Result<()> {
-            drop(env_logger::try_init());
-
             // The other operand of the mutual-exclusivity check: connection string paired
             // with an endpoint (rather than a storage account) must also be rejected.
             let config = Config::from_vars([
@@ -2812,8 +2709,6 @@ mod test {
         #[test]
         #[cfg(feature = "azure")]
         fn no_auth_source_disables_backend() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([("SCCACHE_AZURE_BLOB_CONTAINER", "my-container")])?;
             // A container with no auth source disables Azure (backwards compatible)
             // rather than failing the whole config load.
@@ -2823,8 +2718,6 @@ mod test {
 
         #[test]
         fn toml_endpoint_field() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_toml(
                 r#"
                 [cache.azure]
@@ -2854,8 +2747,6 @@ mod test {
 
         #[test]
         fn toml_connection_string_field() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_toml(
                 r#"
                 [cache.azure]
@@ -2890,8 +2781,6 @@ mod test {
             // missing-auth error is raised later at operator build, see
             // AzureBlobCache::build's test_build_requires_an_auth_source).
 
-            drop(env_logger::try_init());
-
             let config = Config::from_toml(
                 r#"
                 [cache.azure]
@@ -2922,8 +2811,6 @@ mod test {
 
         #[test]
         fn service_account_from_env() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_GCS_BUCKET", "my-bucket"),
                 ("SCCACHE_GCS_SERVICE_ACCOUNT", "my@example.com"),
@@ -2949,8 +2836,6 @@ mod test {
 
         #[test]
         fn credentials_require_bucket_from_env() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_vars([
                 ("SCCACHE_DIR", "/tmp/disk"),
                 ("SCCACHE_GCS_KEY_PATH", "foo.json"),
@@ -2983,8 +2868,6 @@ mod test {
 
         #[test]
         fn credentials_require_bucket_from_toml() -> Result<()> {
-            drop(env_logger::try_init());
-
             let config = Config::from_toml(
                 r#"
                 [cache.disk]
@@ -3028,8 +2911,6 @@ mod test {
         #[test]
         fn toml_parsing() -> Result<()> {
             // Test parsing cache levels from config
-            drop(env_logger::try_init());
-
             let config = Config::from_toml(
                 r#"
                 [cache.disk]
@@ -3060,8 +2941,6 @@ mod test {
         #[test]
         fn backward_compatibility() -> Result<()> {
             // Test that configs without levels still work (single cache selection)
-            drop(env_logger::try_init());
-
             let config = Config::from_toml(
                 r#"
                 [cache.s3]
@@ -3084,8 +2963,6 @@ mod test {
 
         #[test]
         fn invalid_level_from_env() -> Result<()> {
-            drop(env_logger::try_init());
-
             let err_str = Config::from_vars([("SCCACHE_CACHE_MULTILEVEL_CHAIN", "unknown_cache")])
                 .and_then(|conf| conf.validate_vars())
                 .unwrap_err()
@@ -3101,8 +2978,6 @@ mod test {
 
         #[test]
         fn invalid_level_from_toml() -> Result<()> {
-            drop(env_logger::try_init());
-
             let err_str = Config::from_toml(
                 r#"
                 [cache.multilevel]
@@ -3122,8 +2997,6 @@ mod test {
 
         #[test]
         fn missing_config_from_toml() {
-            drop(env_logger::try_init());
-
             let err_str = Config::from_toml(
                 r#"
                 [cache.multilevel]

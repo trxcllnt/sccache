@@ -552,8 +552,6 @@ mod test {
 
     #[test]
     fn from_envs_and_path_merges_file_and_env() -> Result<()> {
-        drop(env_logger::try_init());
-
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("server.toml");
         std::fs::write(
@@ -592,8 +590,6 @@ mod test {
 
     #[test]
     fn load_reads_given_path() -> Result<()> {
-        drop(env_logger::try_init());
-
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("server.toml");
         std::fs::write(&path, "id = \"file-id\"\ntoolchain_cache_size = 1234\n")?;
@@ -611,8 +607,6 @@ mod test {
 
     #[test]
     fn config_from_vars_amqp_addr() -> Result<()> {
-        drop(env_logger::try_init());
-
         assert_eq!(
             Config::from_vars([
                 ("AMQP_ADDR", "amqp://127.0.0.1:5672//"),
@@ -631,8 +625,6 @@ mod test {
 
     #[test]
     fn config_from_vars_redis_addr() -> Result<()> {
-        drop(env_logger::try_init());
-
         assert_eq!(
             Config::from_vars([
                 ("REDIS_ADDR", "redis://127.0.0.1:6379"),
@@ -651,8 +643,6 @@ mod test {
 
     #[test]
     fn config_from_vars() -> Result<()> {
-        drop(env_logger::try_init());
-
         assert_eq!(
             Config::from_vars([
                 (
@@ -753,8 +743,6 @@ mod test {
 
     #[test]
     fn config_from_vars_aliases() -> Result<()> {
-        drop(env_logger::try_init());
-
         assert_eq!(
             Config::from_vars([
                 (
@@ -856,8 +844,6 @@ mod test {
 
     #[test]
     fn config_from_toml() -> Result<()> {
-        drop(env_logger::try_init());
-
         let config = Config::from_toml(
             r#"
             id = "server-1"

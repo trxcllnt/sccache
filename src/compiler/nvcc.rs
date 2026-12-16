@@ -3659,8 +3659,6 @@ mod test {
 
     #[test]
     fn test_rdc_ltoir_object() {
-        drop(env_logger::try_init());
-
         let cwd = Path::new("");
         let out = Path::new("/tmp/out");
         let compile_flag = &NvccCompileFlag::Device;
@@ -3730,8 +3728,6 @@ mod test {
 
     #[tokio::test]
     async fn test_parse_nvcc_lines_with_stdio_redirects() -> Result<()> {
-        drop(env_logger::try_init());
-
         let mut nvcc_internal_files = HashMap::<String, String>::new();
 
         let commands = parse_nvcc_subcommands(
@@ -3770,8 +3766,6 @@ mod test {
 
     #[tokio::test]
     async fn test_group_cuda_tile_commands() -> Result<()> {
-        drop(env_logger::try_init());
-
         let keep_dir = None;
         let mut env_vars = vec![];
         let cwd = Path::new("").to_owned();

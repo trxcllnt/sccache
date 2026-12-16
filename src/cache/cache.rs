@@ -307,8 +307,6 @@ mod test {
 
     #[test]
     fn test_skip_cache_check() -> Result<()> {
-        drop(env_logger::try_init());
-
         let runtime = single_threaded_runtime();
 
         crate::util::block_on(&runtime, async {
@@ -332,8 +330,6 @@ mod test {
 
     #[test]
     fn test_skip_cache_check_multilevel() -> Result<()> {
-        drop(env_logger::try_init());
-
         let runtime = single_threaded_runtime();
 
         crate::util::block_on(&runtime, async {

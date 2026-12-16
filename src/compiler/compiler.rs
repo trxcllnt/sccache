@@ -3120,7 +3120,6 @@ mod test {
 
     #[test]
     fn test_detect_compiler_kind_gcc() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3255,7 +3254,6 @@ mod test {
 
     #[test]
     fn test_detect_compiler_kind_clang() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3342,7 +3340,6 @@ mod test {
 
     #[test]
     fn test_detect_compiler_must_be_clang() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3362,7 +3359,6 @@ mod test {
 
     #[test]
     fn test_detect_compiler_vv_clang() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3385,7 +3381,6 @@ mod test {
 
     #[test]
     fn test_detect_compiler_kind_msvc() {
-        drop(env_logger::try_init());
         let creator = new_creator();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
@@ -3424,7 +3419,6 @@ mod test {
 
     #[test]
     fn test_detect_compiler_kind_nvcc() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3466,7 +3460,6 @@ mod test {
 
     #[test]
     fn test_detect_compiler_kind_nvhpc() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3518,7 +3511,6 @@ mod test {
 
     #[test]
     fn test_detect_compiler_kind_rustc() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         // Windows uses bin, everything else uses lib. Just create both.
         fs::create_dir(f.tempdir.path().join("lib")).unwrap();
@@ -3537,7 +3529,6 @@ mod test {
 
     #[test]
     fn test_is_rustc_like() {
-        drop(env_logger::try_init());
         assert!(is_rustc_like("rustc"));
         assert!(is_rustc_like("rustc.exe"));
         assert!(is_rustc_like("/path/to/rustc.exe"));
@@ -3590,7 +3581,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_detect_compiler_kind_rustc_workspace_wrapper() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         // Windows uses bin, everything else uses lib. Just create both.
         fs::create_dir(f.tempdir.path().join("lib")).unwrap();
@@ -3653,7 +3643,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_detect_compiler_kind_diab() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3672,7 +3661,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_detect_compiler_kind_unknown() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3699,7 +3687,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_detect_compiler_kind_process_fail() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -3723,7 +3710,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_compiler_version_affects_hash() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let clang = f.mk_bin("clang").unwrap();
         let creator = new_creator();
@@ -3875,7 +3861,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_assembler_affects_hash() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let clang = f.mk_bin("clang").unwrap();
         let creator = new_creator();
@@ -3964,7 +3949,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_common_args_affects_hash() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -4037,7 +4021,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_preprocessed_file_works_without_preprocessor_call() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         let clang = f.mk_bin("clang").unwrap();
         let creator = new_creator();
@@ -4100,7 +4083,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_get_compiler_info() {
-        drop(env_logger::try_init());
         let creator = new_creator();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
@@ -4141,7 +4123,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_compiler_get_cached_or_compile() {
-        drop(env_logger::try_init());
         let pending = crate::server::SccacheGauge::default();
         let creator = new_creator();
         let f = TestFixture::new();
@@ -4290,7 +4271,6 @@ LLVM version: 6.0",
     #[test_case(false ; "server needs toolchain")]
     #[cfg(feature = "dist-client")]
     fn test_compiler_get_cached_or_compile_dist(server_already_has_toolchain: bool) {
-        drop(env_logger::try_init());
         let pending = crate::server::SccacheGauge::default();
         let creator = new_creator();
         let f = TestFixture::new();
@@ -4447,7 +4427,6 @@ LLVM version: 6.0",
     /// miss.
     #[test]
     fn test_compiler_get_cached_or_compile_cache_error() {
-        drop(env_logger::try_init());
         let pending = crate::server::SccacheGauge::default();
         let creator = new_creator();
         let f = TestFixture::new();
@@ -4564,7 +4543,6 @@ LLVM version: 6.0",
     #[test]
     /// Test that cache read timing is recorded.
     fn test_compiler_get_cached_or_compile_cache_get_timing() {
-        drop(env_logger::try_init());
         let pending = crate::server::SccacheGauge::default();
         let creator = new_creator();
         let f = TestFixture::new();
@@ -4680,7 +4658,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_compiler_get_cached_or_compile_force_recache() {
-        drop(env_logger::try_init());
         let pending = crate::server::SccacheGauge::default();
         let creator = new_creator();
         let f = TestFixture::new();
@@ -4837,7 +4814,6 @@ LLVM version: 6.0",
 
     #[test]
     fn test_compiler_get_cached_or_compile_preprocessor_error() {
-        drop(env_logger::try_init());
         let pending = crate::server::SccacheGauge::default();
         let creator = new_creator();
         let f = TestFixture::new();
@@ -4933,7 +4909,6 @@ LLVM version: 6.0",
     #[test]
     #[cfg(feature = "dist-client")]
     fn test_compiler_get_cached_or_compile_dist_failed_compile() {
-        drop(env_logger::try_init());
         let pending = crate::server::SccacheGauge::default();
         let creator = new_creator();
         let f = TestFixture::new();
@@ -5041,7 +5016,6 @@ LLVM version: 6.0",
     #[test]
     #[cfg(feature = "dist-client")]
     fn test_compiler_get_cached_or_compile_dist_error() {
-        drop(env_logger::try_init());
         let pending = crate::server::SccacheGauge::default();
         let creator = new_creator();
         let f = TestFixture::new();

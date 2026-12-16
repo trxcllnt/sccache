@@ -195,8 +195,6 @@ fn test_needed_rustlib_entries() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn test_toolchain_package_through_symlinked_libdir() {
-    drop(env_logger::try_init());
-
     use crate::{dist::pkg::ToolchainPackager, test::utils::*};
     use std::io::Read;
 
@@ -4529,7 +4527,6 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
     #[test]
     fn test_generate_hash_key() {
         use ar::{Builder, Header};
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         const FAKE_DIGEST: &str = "abcd1234";
         const BAZ_O_SIZE: u64 = 1024;
@@ -4675,7 +4672,6 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
 
     #[test]
     fn test_generate_hash_key_reuses_dep_info() {
-        drop(env_logger::try_init());
         let f = TestFixture::new();
         for s in ["foo.rs", "bar.rs", "bar.rlib"] {
             f.touch(s).unwrap();
@@ -4997,8 +4993,6 @@ foo.rs:
                 MockStorage::new(None, false).with_basedirs(basedirs),
             )
         }
-
-        drop(env_logger::try_init());
 
         let a = TestFixture::new();
         let b = TestFixture::new();
