@@ -1989,14 +1989,17 @@ fn fold_env_vars_or_split_into_exe_and_args(
 
     // Find the full binary path
     let env_path = env_vars_nvcc
-        .get("PATH")
-        .map(|(v, _)| OsStr::new(v))
-        .or_else(|| {
-            env_vars
-                .iter()
-                .find(|(k, _)| k == "PATH")
-                .map(|(_, v)| v.as_os_str())
-        });
+        .iter()
+        .map(|(k, (v, _))| (OsStr::new(k), OsStr::new(v)))
+        .chain(env_vars.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())))
+        .find(|(k, _)| {
+            if cfg!(windows) {
+                k.eq_ignore_ascii_case("PATH")
+            } else {
+                *k == "PATH"
+            }
+        })
+        .map(|(_, p)| p);
 
     let exe = crate::util::which_in(OsStr::new(&exe), env_path, cwd)
         .unwrap_or_else(|_| PathBuf::from(exe));
@@ -2755,6 +2758,99 @@ mod test {
             permissions.set_mode(0o755);
             fs::set_permissions(&path, permissions).unwrap();
         }
+    }
+
+    #[test_case::test_case("PATH"; "uppercase")]
+    #[cfg_attr(windows, test_case::test_case("Path"; "mixed_case"))]
+    fn test_select_nvcc_subcommands_path(path_name: &str) {
+        let inherited_dir = tempfile::tempdir().unwrap();
+        let dryrun_dir = tempfile::tempdir().unwrap();
+        for dir in [inherited_dir.path(), dryrun_dir.path()] {
+            fake_executable(dir, "host-compiler");
+        }
+        let executable_name = format!("host-compiler{}", std::env::consts::EXE_SUFFIX);
+        let inherited_executable = inherited_dir.path().join(&executable_name);
+        let inherited_env = vec![(
+            path_name.into(),
+            inherited_dir.path().as_os_str().to_owned(),
+        )];
+
+        for (dryrun, mut env_vars, expected_executable) in [
+            (
+                "#$ host-compiler -c kernel.cu\n".to_owned(),
+                inherited_env.clone(),
+                inherited_executable.clone(),
+            ),
+            (
+                format!(
+                    "#$ PATH={}\n#$ host-compiler -c kernel.cu\n",
+                    dryrun_dir.path().display()
+                ),
+                inherited_env,
+                dryrun_dir.path().join(&executable_name),
+            ),
+            (
+                format!("#$ \"{}\" -c kernel.cu\n", inherited_executable.display()),
+                vec![],
+                inherited_executable,
+            ),
+        ] {
+            let creator = new_creator();
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    dryrun.as_bytes(),
+                    dryrun.as_bytes(),
+                )),
+            );
+            let commands = select_nvcc_subcommands(
+                &creator,
+                &inherited_dir.path().join("nvcc"),
+                inherited_dir.path(),
+                &mut env_vars,
+                &[],
+                &NvccCompileFlag::Device,
+                &NvccHostCompiler::Gcc,
+                &mut HashMap::new(),
+                Path::new("kernel.o"),
+                &|_, _| true,
+            )
+            .wait()
+            .unwrap();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(
+                fs::canonicalize(&commands[0].1).unwrap(),
+                fs::canonicalize(expected_executable).unwrap()
+            );
+            assert_eq!(commands[0].2, ["-c", "kernel.cu"]);
+        }
+    }
+
+    #[test]
+    fn test_select_nvcc_subcommands_without_path_does_not_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let creator = new_creator();
+        let dryrun = b"#$ host-compiler -c kernel.cu\n";
+        next_command(&creator, Ok(MockChild::new(exit_status(0), dryrun, dryrun)));
+        let (_, exe, _) = select_nvcc_subcommands(
+            &creator,
+            &dir.path().join("nvcc"),
+            dir.path(),
+            &mut vec![],
+            &[],
+            &NvccCompileFlag::Device,
+            &NvccHostCompiler::Gcc,
+            &mut HashMap::new(),
+            Path::new("kernel.o"),
+            &|_, _| true,
+        )
+        .wait()
+        .unwrap()
+        .first()
+        .unwrap()
+        .clone();
+        assert_eq!(exe.as_path(), Path::new("host-compiler"));
     }
 
     #[test]
