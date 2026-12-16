@@ -44,10 +44,7 @@ use std::{
     time::Duration,
 };
 use strip_ansi_escapes::Writer;
-use tokio::{
-    io::AsyncReadExt,
-    runtime::{Builder, Runtime},
-};
+use tokio::{io::AsyncReadExt, runtime::Runtime};
 
 /// The default sccache server port.
 pub const DEFAULT_PORT: u16 = 4226;
@@ -1131,15 +1128,12 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 &get_addr(),
                 Duration::from_millis(config.server_startup_timeout_ms),
             )?;
-            if config.client_side_mode {
-                // Under make -jN each CLI process gets only 2 worker threads;
-                // one for preprocessing/compilation and one for IPC.  The
-                // blocking thread pool absorbs zstd/zip work.
-                let mut runtime = Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()?;
-                let res = do_compile_client_side::<ProcessCommandCreator>(
+            // One compile needs no worker threads of its own: starting two in
+            // every invocation cost about 1ms per cache hit. The blocking
+            // thread pool still absorbs zstd/zip work.
+            let mut runtime = new_client_runtime()?;
+            let res = if config.client_side_mode {
+                do_compile_client_side::<ProcessCommandCreator>(
                     &jobserver,
                     &mut runtime,
                     conn,
@@ -1150,23 +1144,22 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                     env_vars,
                     &mut io::stdout(),
                     &mut io::stderr(),
-                );
-                return res.context("failed to execute compile");
-            }
-            let mut runtime = new_client_runtime()?;
-            let res = do_compile(
-                ProcessCommandCreator::new(&jobserver),
-                &mut runtime,
-                conn,
-                exe.as_ref(),
-                cmdline,
-                &cwd,
-                env::var_os("PATH"),
-                env_vars,
-                config.dist.fallback_to_local_compile,
-                &mut io::stdout(),
-                &mut io::stderr(),
-            );
+                )
+            } else {
+                do_compile(
+                    ProcessCommandCreator::new(&jobserver),
+                    &mut runtime,
+                    conn,
+                    exe.as_ref(),
+                    cmdline,
+                    &cwd,
+                    env::var_os("PATH"),
+                    env_vars,
+                    config.dist.fallback_to_local_compile,
+                    &mut io::stdout(),
+                    &mut io::stderr(),
+                )
+            };
             return res.context("failed to execute compile");
         }
     }
