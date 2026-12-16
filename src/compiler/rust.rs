@@ -5769,7 +5769,7 @@ foo.rs:
             .prefix("sccache_test")
             .tempdir()
             .unwrap();
-        let root = tempdir.path();
+        let root = dunce::canonicalize(tempdir.path()).unwrap();
 
         fs::create_dir_all(root.join("sysdeps/nptl/bits")).unwrap();
         fs::create_dir_all(root.join("sysdeps/nptl/bits-other")).unwrap();
@@ -5810,7 +5810,7 @@ foo.rs:
                 root.join("src/sub/helper.rs"),
                 root.join("src/sub/../lib.rs"),
             ],
-            output_dirs: vec![root.to_owned()],
+            output_dirs: vec![root.clone()],
             rlib_dep_reader: None,
         });
 
