@@ -918,7 +918,33 @@ fn test_symlinked_exe() {
         let compiler_alias_version = get_version(
             client
                 .command(&sccache_compiler_alias)
-                .envs(compiler.env_vars),
+                .envs(compiler.env_vars.clone()),
+        );
+        assert_eq!(compiler_version, compiler_alias_version);
+
+        fs::remove_file(&sccache_compiler_alias).unwrap();
+
+        // The alias directory is on PATH as a relative entry, so sccache has to
+        // skip it to find the real compiler instead of itself.
+        let wrapper_dir = tempdir.path().join("wrappers");
+        fs::create_dir_all(&wrapper_dir).unwrap();
+        let sccache_compiler_alias = wrapper_dir.join(exe_filename);
+        unix_fs::symlink(&sccache_path, &sccache_compiler_alias).unwrap();
+        let compiler_dir = Path::new(&compiler.exe).parent().unwrap();
+        let path = std::env::join_paths(
+            [Path::new("wrappers"), compiler_dir]
+                .into_iter()
+                .map(Path::to_path_buf)
+                .chain(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                )),
+        )
+        .unwrap();
+        let compiler_alias_version = get_version(
+            client
+                .command(&sccache_compiler_alias)
+                .envs(compiler.env_vars)
+                .env("PATH", path),
         );
         assert_eq!(compiler_version, compiler_alias_version);
 

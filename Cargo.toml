@@ -185,8 +185,7 @@ unit-prefix = "0.5"
 url = { version = "2", optional = true }
 uuid = { version = "1.9", features = ["v4"] }
 walkdir = "2"
-# by default which pulls in an outdated failure version
-which = { version = "6", default-features = false }
+which = "8"
 winsplit = "0.1"
 zip = { version = "9", default-features = false }
 zstd = "0.13"
