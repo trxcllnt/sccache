@@ -654,7 +654,7 @@ mod test {
             Redis, S3, Webdav,
         },
     };
-    use std::{collections::BTreeMap, ffi::OsString};
+    use std::{collections::BTreeMap, ffi::OsString, num::NonZeroU64};
     #[cfg(any_dist)]
     use {crate::config::utils::HTTPUrl, std::str::FromStr};
 
@@ -1192,6 +1192,7 @@ mod test {
                 Memcached::from_url("memcached_url").into(),
                 Redis {
                     ttl: 100,
+                    io_timeout_secs: NonZeroU64::new(2),
                     ..Redis::from_url("redis_url")
                 }
                 .into(),
@@ -1252,6 +1253,8 @@ mod test {
             ("SCCACHE_REDIS", "redis_url"),
             // SCCACHE_REDIS_EXPIRATION -> SCCACHE_CACHE_REDIS_TTL
             ("SCCACHE_REDIS_EXPIRATION", "100"),
+            // SCCACHE_REDIS_IO_TIMEOUT_SECS -> SCCACHE_CACHE_REDIS_IO_TIMEOUT_SECS
+            ("SCCACHE_REDIS_IO_TIMEOUT_SECS", "2"),
             // SCCACHE_DIST_SCHEDULER_URL -> SCCACHE_DIST_URL
             ("SCCACHE_DIST_SCHEDULER_URL", "http://scheduler.url"),
             // SCCACHE_DIST_CONNECT_TIMEOUT -> SCCACHE_DIST_NET_CONNECT_TIMEOUT
@@ -1291,6 +1294,7 @@ mod test {
                 Memcached::from_url("memcached_url").into(),
                 Redis {
                     ttl: 100,
+                    io_timeout_secs: NonZeroU64::new(2),
                     ..Redis::from_url("redis_url")
                 }
                 .into(),
@@ -1349,6 +1353,7 @@ mod test {
             [cache.redis]
             url = "redis_url"
             expiration = 100
+            io_timeout_secs = 2
 
             [cache.multilevel]
             chain = ["gcs", "memcached", "redis"]

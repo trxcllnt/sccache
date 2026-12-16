@@ -774,6 +774,7 @@ impl From<config::cache::Redis> for StorageBuilder {
             db,
             url,
             ttl,
+            io_timeout_secs,
             connection_pool_max_size,
             key_prefix,
             rw_mode,
@@ -781,6 +782,7 @@ impl From<config::cache::Redis> for StorageBuilder {
         } = config;
 
         let connection_pool_max_size = connection_pool_max_size.unwrap_or(10);
+        let io_timeout_secs = io_timeout_secs.map(|secs| Duration::from_secs(secs.get()));
 
         Self::default()
             .enabled(enabled)
@@ -797,6 +799,7 @@ impl From<config::cache::Redis> for StorageBuilder {
                             &key_prefix,
                             ttl,
                             connection_pool_max_size,
+                            io_timeout_secs,
                         )
                     }
                     (None, Some(urls), None) => {
@@ -809,6 +812,7 @@ impl From<config::cache::Redis> for StorageBuilder {
                             &key_prefix,
                             ttl,
                             connection_pool_max_size,
+                            io_timeout_secs,
                         )
                     }
                     (None, None, Some(url)) => {
@@ -817,7 +821,7 @@ impl From<config::cache::Redis> for StorageBuilder {
                             bail!("`username`, `password` and `db` has no effect when `url` is set. Please use `endpoint` or `cluster_endpoints` for new API accessing");
                         }
 
-                        cache::redis::RedisCache::build_from_url(url, &key_prefix, ttl, connection_pool_max_size)
+                        cache::redis::RedisCache::build_from_url(url, &key_prefix, ttl, connection_pool_max_size, io_timeout_secs)
                     }
                     _ => bail!("Only one of `endpoint`, `cluster_endpoints`, `url` must be set"),
                 }
@@ -833,6 +837,7 @@ impl From<config::cache::Redis> for StorageBuilder {
                                 &key_prefix,
                                 ttl,
                                 connection_pool_max_size,
+                                io_timeout_secs,
                             )?
                         } else {
                             cache::redis::RedisCache::build_single(
@@ -843,6 +848,7 @@ impl From<config::cache::Redis> for StorageBuilder {
                                 &key_prefix,
                                 ttl,
                                 connection_pool_max_size,
+                                io_timeout_secs,
                             )?
                         };
                         let reader = Arc::new(RemoteStorage::new(reader, basedirs.clone()));

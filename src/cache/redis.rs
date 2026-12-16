@@ -17,6 +17,7 @@ use crate::errors::*;
 use opendal::Operator;
 use opendal::services::Redis;
 use opendal_layer_logging::LoggingLayer;
+use opendal_layer_timeout::TimeoutLayer;
 use std::collections::HashMap;
 use std::time::Duration;
 use url::Url;
@@ -31,6 +32,7 @@ impl RedisCache {
         key_prefix: &str,
         ttl: u64,
         connection_pool_max_size: usize,
+        io_timeout: Option<Duration>,
     ) -> Result<Operator> {
         let parsed = Url::parse(url)?;
 
@@ -56,11 +58,11 @@ impl RedisCache {
             .map(|v| v.parse().unwrap_or_default())
             .unwrap_or_default());
 
-        let op = Operator::new(builder)?.layer(LoggingLayer::default());
-        Ok(op)
+        Self::build_operator(builder, io_timeout)
     }
 
     /// Create a new `RedisCache` for the given single instance.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_single(
         endpoint: &str,
         username: Option<&str>,
@@ -69,6 +71,7 @@ impl RedisCache {
         key_prefix: &str,
         ttl: u64,
         connection_pool_max_size: usize,
+        io_timeout: Option<Duration>,
     ) -> Result<Operator> {
         let builder = Redis::default().endpoint(endpoint);
 
@@ -80,10 +83,12 @@ impl RedisCache {
             key_prefix,
             ttl,
             connection_pool_max_size,
+            io_timeout,
         )
     }
 
     /// Create a new `RedisCache` for the given cluster.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_cluster(
         endpoints: &str,
         username: Option<&str>,
@@ -92,6 +97,7 @@ impl RedisCache {
         key_prefix: &str,
         ttl: u64,
         connection_pool_max_size: usize,
+        io_timeout: Option<Duration>,
     ) -> Result<Operator> {
         let builder = Redis::default().cluster_endpoints(endpoints);
 
@@ -103,9 +109,11 @@ impl RedisCache {
             key_prefix,
             ttl,
             connection_pool_max_size,
+            io_timeout,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_common(
         mut builder: Redis,
         username: Option<&str>,
@@ -114,6 +122,7 @@ impl RedisCache {
         key_prefix: &str,
         ttl: u64,
         connection_pool_max_size: usize,
+        io_timeout: Option<Duration>,
     ) -> Result<Operator> {
         builder = builder
             .username(username.unwrap_or_default())
@@ -127,7 +136,58 @@ impl RedisCache {
             builder = builder.default_ttl(Duration::from_secs(ttl));
         }
 
-        let op = Operator::new(builder)?.layer(LoggingLayer::default());
-        Ok(op)
+        Self::build_operator(builder, io_timeout)
+    }
+
+    fn build_operator(builder: Redis, io_timeout: Option<Duration>) -> Result<Operator> {
+        let mut op = Operator::new(builder)?;
+        if let Some(io_timeout) = io_timeout {
+            op = op.layer(TimeoutLayer::new().with_io_timeout(io_timeout));
+        }
+        Ok(op.layer(LoggingLayer::default()))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn test_io_timeout_bounds_connection_acquisition() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("redis://{}", listener.local_addr().unwrap());
+        let stalled_server = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            loop {
+                connections.push(listener.accept().await.unwrap().0);
+            }
+        });
+
+        let timeout = Some(Duration::from_millis(50));
+        // Shorter than the cluster client's own one-second connection timeout.
+        let watchdog = Duration::from_millis(100);
+        let operators = [
+            RedisCache::build_single(&endpoint, None, None, 0, "", 0, 10, timeout).unwrap(),
+            RedisCache::build_cluster(&endpoint, None, None, 0, "", 0, 10, timeout).unwrap(),
+            RedisCache::build_from_url(&endpoint, "", 0, 10, timeout).unwrap(),
+        ];
+
+        for operator in operators {
+            let error = tokio::time::timeout(watchdog, operator.read("missing"))
+                .await
+                .expect("Redis read exceeded the configured IO deadline")
+                .unwrap_err();
+            assert_eq!(error.kind(), opendal::ErrorKind::Unexpected);
+            assert!(error.is_temporary());
+
+            let error = tokio::time::timeout(watchdog, operator.write("key", "value"))
+                .await
+                .expect("Redis write exceeded the configured IO deadline")
+                .unwrap_err();
+            assert_eq!(error.kind(), opendal::ErrorKind::Unexpected);
+            assert!(error.is_temporary());
+        }
+
+        stalled_server.abort();
     }
 }

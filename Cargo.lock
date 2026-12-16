@@ -3467,6 +3467,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opendal-layer-timeout"
+version = "0.58.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08956ddda07465449bfd48825f4f0f25e0351278ac974eaa659895d9d74f2c80"
+dependencies = [
+ "opendal-core",
+ "tokio",
+]
+
+[[package]]
 name = "opendal-service-azblob"
 version = "0.58.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4864,6 +4874,7 @@ dependencies = [
  "opendal-http-transport-reqwest",
  "opendal-layer-logging",
  "opendal-layer-retry",
+ "opendal-layer-timeout",
  "pastey",
  "predicates",
  "rand 0.8.8",

@@ -395,6 +395,7 @@ mod test {
             "test-prefix",
             0,
             10,
+            None,
         )
         .expect("Failed to create Redis cache operator");
 
@@ -426,6 +427,7 @@ mod test {
             "test-prefix",
             0,
             10,
+            None,
         )
         .expect("Failed to create Redis cache operator");
 

@@ -19,7 +19,7 @@ use crate::{
 use itertools::Itertools;
 use serde::{Deserialize, Serialize, de};
 use serde_with::{PickFirst, StringWithSeparator, formats::CommaSeparator, serde_as};
-use std::{collections::BTreeMap, fmt, path::PathBuf, str::FromStr};
+use std::{collections::BTreeMap, fmt, num::NonZeroU64, path::PathBuf, str::FromStr};
 
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
 pub struct Caches {
@@ -944,19 +944,6 @@ impl GHA {
     }
 }
 
-/// Memcached's default value of expiration is 10800s (3 hours), which is too
-/// short for use case of sccache.
-///
-/// We increase the default expiration to 86400s (1 day) to balance between
-/// memory consumpation and cache hit rate.
-///
-/// Please change this value freely if we have a better choice.
-const DEFAULT_MEMCACHED_CACHE_EXPIRATION: u32 = 86400;
-
-fn default_memcached_cache_expiration() -> u32 {
-    DEFAULT_MEMCACHED_CACHE_EXPIRATION
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memcached {
     #[serde(
@@ -974,13 +961,14 @@ pub struct Memcached {
     ///
     /// Default to 24 hours (86400)
     /// Up to 30 days (2592000)
-    #[serde(default = "default_memcached_cache_expiration")]
+    #[serde(default = "defaults::default_memcached_cache_expiration")]
     pub expiration: u32,
     #[serde(default)]
     pub key_prefix: String,
     /// The maximum number of connections allowed.
     ///
     /// Default to 10
+    #[serde(default = "defaults::default_connection_pool_max_size")]
     pub connection_pool_max_size: Option<usize>,
     #[serde(default)]
     pub rw_mode: CacheMode,
@@ -993,9 +981,9 @@ impl Memcached {
             url: url.into(),
             username: Default::default(),
             password: Default::default(),
-            expiration: default_memcached_cache_expiration(),
+            expiration: defaults::default_memcached_cache_expiration(),
             key_prefix: Default::default(),
-            connection_pool_max_size: Default::default(),
+            connection_pool_max_size: defaults::default_connection_pool_max_size(),
             rw_mode: Default::default(),
         }
     }
@@ -1037,9 +1025,12 @@ pub struct Redis {
     /// Default to infinity (0) as redis does
     #[serde(default, alias = "expiration")]
     pub ttl: u64,
+    #[serde(default)]
+    pub io_timeout_secs: Option<NonZeroU64>,
     /// The maximum number of connections allowed.
     ///
     /// Default to 10
+    #[serde(default = "defaults::default_connection_pool_max_size")]
     pub connection_pool_max_size: Option<usize>,
     #[serde(default)]
     pub key_prefix: String,
@@ -1059,7 +1050,8 @@ impl Redis {
             password: Default::default(),
             db: Default::default(),
             ttl: Default::default(),
-            connection_pool_max_size: Default::default(),
+            io_timeout_secs: Default::default(),
+            connection_pool_max_size: defaults::default_connection_pool_max_size(),
             key_prefix: Default::default(),
             rw_mode: Default::default(),
         }
@@ -1540,6 +1532,23 @@ pub mod defaults {
 
     pub fn default_read_timeout() -> u64 {
         Duration::from_secs(60).as_secs()
+    }
+
+    pub fn default_connection_pool_max_size() -> Option<usize> {
+        Some(10)
+    }
+
+    /// Memcached's default value of expiration is 10800s (3 hours), which is too
+    /// short for use case of sccache.
+    ///
+    /// We increase the default expiration to 86400s (1 day) to balance between
+    /// memory consumpation and cache hit rate.
+    ///
+    /// Please change this value freely if we have a better choice.
+    const DEFAULT_MEMCACHED_CACHE_EXPIRATION: u32 = 86400;
+
+    pub fn default_memcached_cache_expiration() -> u32 {
+        DEFAULT_MEMCACHED_CACHE_EXPIRATION
     }
 }
 
