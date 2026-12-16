@@ -2644,29 +2644,21 @@ impl MulticastState {
     }
 }
 
-/// Simplify a path to one without any relative components, erroring if it looks
-/// like there could be any symlink complexity that means a simplified path is not
-/// equivalent to the original (see the documentation of `fs::canonicalize` for an
-/// example).
-///
-/// So why avoid resolving symlinks? Any path that we are trying to simplify has
-/// (usually) been added to an archive because something will try access it, but
-/// resolving symlinks (be they for the actual file or directory components) can
-/// make the accessed path 'disappear' in favour of the canonical path.
-pub fn simplify_path<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
-    SimplifyPath {
-        dirs: None,
-        resolved_symlinks: None,
-    }
-    .simplify(path.as_ref())
-}
-
 pub struct SimplifyPath<'a> {
     pub dirs: Option<&'a mut BTreeSet<PathBuf>>,
     pub resolved_symlinks: Option<&'a mut BTreeMap<PathBuf, PathBuf>>,
 }
 
 impl SimplifyPath<'_> {
+    /// Simplify a path to one without any relative components, erroring if it looks
+    /// like there could be any symlink complexity that means a simplified path is not
+    /// equivalent to the original (see the documentation of `fs::canonicalize` for an
+    /// example).
+    ///
+    /// So why avoid resolving symlinks? Any path that we are trying to simplify has
+    /// (usually) been added to an archive because something will try access it, but
+    /// resolving symlinks (be they for the actual file or directory components) can
+    /// make the accessed path 'disappear' in favour of the canonical path.
     pub fn simplify(&mut self, path: &Path) -> Result<PathBuf> {
         use std::path::Component;
 
@@ -3213,7 +3205,7 @@ pub fn resolve_compiler_avoiding_wrapper(
 
     // Helper to check if a path points to ccache/sccache (via symlink resolution)
     let resolves_to_wrapper = |path: &Path| -> bool {
-        std::fs::canonicalize(path)
+        dunce::canonicalize(path)
             .ok()
             .and_then(|canonical| canonical.file_name().map(|n| n.to_os_string()))
             .map(|name| {

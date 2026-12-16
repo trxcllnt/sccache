@@ -1086,7 +1086,7 @@ fn test_multiarch_depfile_matches_compiler() {
         let args = compile_cmdline(
             compiler.name,
             &compiler.exe,
-            std::fs::canonicalize(tempdir.path().join(SRC))
+            dunce::canonicalize(tempdir.path().join(SRC))
                 .unwrap()
                 .to_str()
                 .unwrap(),

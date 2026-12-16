@@ -816,12 +816,7 @@ fn write_out_dir_crate(checkout: &Path) -> Result<()> {
 /// The test's tempdir by its real path, which is how cargo names it in `CARGO_MANIFEST_DIR`
 /// and `[env]` paths; on macOS the tempdir is under a symlink to /private.
 fn real_tempdir(test_info: &CargoTest) -> Result<PathBuf> {
-    let path = test_info.tempdir.path();
-    if cfg!(unix) {
-        Ok(fs::canonicalize(path)?)
-    } else {
-        Ok(path.to_owned())
-    }
+    Ok(dunce::canonicalize(test_info.tempdir.path())?)
 }
 
 /// A crate and its path dependency, built from two checkouts listed in `SCCACHE_BASEDIRS`,
