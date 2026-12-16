@@ -1178,6 +1178,12 @@ where
 type SccacheRequest = Message<Request, Body<()>>;
 type SccacheResponse = Message<Response, Pin<Box<dyn Stream<Item = Result<Response>> + Send>>>;
 
+fn storage_read_error(key: &str, error: Error) -> Response {
+    let message = format!("{error:#}");
+    warn!("Cache lookup failed for key {key}: {message}");
+    Response::StorageReadError(message)
+}
+
 /// Messages sent from all services to the main event loop indicating activity.
 ///
 /// Whenever a request is receive a `Request` message is sent which will reset
@@ -1241,7 +1247,6 @@ where
                 }
                 Request::StorageHandshake => {
                     let storage = &me.storage;
-
                     trace!("handle_client: storage_handshake");
                     let info = StorageHandshakeInfo {
                         location: storage.location().await,
@@ -1256,9 +1261,11 @@ where
                 Request::StorageGetPath { key } => {
                     trace!("handle_client: storage_get_path key={key}");
                     let storage = &me.storage;
-                    Ok(Message::WithoutBody(Response::StorageGetPath(
-                        storage.get_path(&key).await,
-                    )))
+                    let response = match storage.get_path(&key).await {
+                        Ok(result) => Response::StorageGetPath(result),
+                        Err(error) => storage_read_error(&key, error),
+                    };
+                    Ok(Message::WithoutBody(response))
                 }
                 Request::StorageDelPath { key } => {
                     trace!("handle_client: storage_del_path key={key}");
@@ -1270,15 +1277,12 @@ where
                 Request::StorageGetRaw { key } => {
                     trace!("handle_client: storage_get key={key}");
                     let storage = &me.storage;
-                    let resp = match storage.get(&key).await {
+                    let response = match storage.get(&key).await {
                         Ok(Cache::Hit(data)) => Response::StorageGetRaw(Some(data.to_vec())),
                         Ok(Cache::Miss) => Response::StorageGetRaw(None),
-                        Err(e) => {
-                            warn!("storage_get error: {e:#}");
-                            Response::StorageGetRaw(None)
-                        }
+                        Err(error) => storage_read_error(&key, error),
                     };
-                    Ok(Message::WithoutBody(resp))
+                    Ok(Message::WithoutBody(response))
                 }
                 Request::StoragePutRaw { key, data } => {
                     trace!("handle_client: storage_put key={key}");
@@ -3051,8 +3055,10 @@ fn fatal_error_message(err: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::{CacheRead, Storage};
     use crate::mock_command::{MockChild, MockCommandCreator, exit_status};
     use crate::test::utils::{TestFixture, next_command, next_command_calls};
+    use crate::util;
 
     struct StringWriter {
         buffer: String,
@@ -3197,7 +3203,7 @@ mod tests {
             Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
         ));
 
-        let status = runtime.block_on(container.get_status());
+        let status = util::block_on(&runtime, container.get_status());
 
         assert!(matches!(status, DistInfo::Disabled(_)));
     }
@@ -3407,8 +3413,7 @@ mod tests {
             info,
         );
         let request: SccacheRequest = Message::WithoutBody(Request::StorageHandshake);
-        let response = runtime
-            .block_on(Arc::new(service).call(request))
+        let response = util::block_on(&runtime, Arc::new(service).call(request))
             .unwrap()
             .into_inner();
 
@@ -3532,12 +3537,196 @@ mod tests {
         };
         assert!(matches!(resp, CompileResponse::CompileStarted));
 
-        let mut body = runtime.block_on(body.try_collect::<Vec<_>>()).unwrap();
+        let mut body = util::block_on(runtime, body.try_collect::<Vec<_>>()).unwrap();
         let finished = match body.pop() {
             Some(Response::CompileFinished(finished)) => finished,
             other => panic!("body must end with CompileFinished, got {other:?}"),
         };
         (body, finished)
+    }
+
+    fn connect_ipc_storage(
+        runtime: &Runtime,
+        storage: Arc<dyn Storage>,
+    ) -> (
+        crate::cache::IpcStorage,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let listener =
+            util::block_on(runtime, tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = crate::net::SocketAddr::Net(listener.local_addr().unwrap());
+        let service = MockService::mock_with_storage(storage, runtime.handle().clone());
+        let server = runtime.spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            service.bind(socket).await
+        });
+        let conn = Arc::new(std::sync::Mutex::new(
+            crate::client::connect_to_server(&addr).unwrap(),
+        ));
+        let storage = crate::cache::ipc_storage::IpcStorage::connect(conn).unwrap();
+        (storage, server)
+    }
+
+    #[test_case::test_case(Err(anyhow!("backend read failed")), true; "backend_error")]
+    #[test_case::test_case(Ok(Cache::Hit(Bytes::from_static(b"not a zip").into())), true; "invalid_archive")]
+    #[test_case::test_case(Ok(Cache::Miss), false; "normal_miss")]
+    fn ipc_lookup_outcomes_reach_service_stats(
+        lookup: Result<Cache<opendal::Buffer>>,
+        read_error: bool,
+    ) {
+        use crate::test::mock_storage::MockStorage;
+
+        let (_f, runtime, mut service, compile) = rustc_miss_fixture();
+        let backend = Arc::new(MockStorage::new(None, false));
+        backend.next_get(lookup);
+        let (storage, server) = connect_ipc_storage(&runtime, backend);
+        service.storage = Arc::new(storage);
+
+        let (response, finished, _) =
+            util::block_on(&runtime, service.compile_direct(compile, &mut Vec::new())).unwrap();
+        assert!(matches!(response, CompileResponse::CompileStarted));
+        assert_eq!(finished.unwrap().output.code(), Some(0));
+        assert_eq!(service.creator.lock().unwrap().children.len(), 0);
+        let stats = util::block_on(&runtime, service.take_stats());
+        assert_eq!(stats.cache_read_errors, u64::from(read_error));
+        assert_eq!(stats.cache_misses.all(), 1);
+        assert_eq!(stats.compilations, 1);
+        assert_eq!(stats.requests_executed, 1);
+        assert_eq!(stats.cache_timeouts, 0);
+        assert_eq!(stats.cache_hits.all(), 0);
+        assert_eq!(stats.compile_fails, 0);
+
+        drop(service);
+        util::block_on(&runtime, server).unwrap().unwrap();
+    }
+
+    #[test]
+    fn ipc_disk_lookup_preserves_hits_misses_and_archive_errors() {
+        use crate::cache::{Cache, CacheWrite};
+
+        let (_f, runtime, service, _compile) = rustc_miss_fixture();
+        let (storage, server) = connect_ipc_storage(&runtime, service.storage.clone());
+        let key = "0123456789abcdef";
+        assert!(matches!(
+            util::block_on(&runtime, storage.get(key)).unwrap(),
+            Cache::Miss
+        ));
+
+        let mut entry = CacheWrite::new();
+        entry.put_stdout(b"cached output").unwrap();
+        util::block_on(
+            &runtime,
+            service.storage.put(key, entry.finish().unwrap().into()),
+        )
+        .unwrap();
+        match util::block_on(&runtime, storage.get(key)).unwrap() {
+            Cache::Hit(entry) => assert_eq!(
+                CacheRead::try_from(entry).unwrap().get_stdout(),
+                b"cached output"
+            ),
+            _ => panic!("expected a cache hit"),
+        }
+
+        util::block_on(
+            &runtime,
+            service
+                .storage
+                .put(key, Bytes::from_static(b"not a zip").into()),
+        )
+        .unwrap();
+
+        let Ok(Cache::Hit(entry)) = util::block_on(&runtime, storage.get(key)) else {
+            panic!("expected a cache hit");
+        };
+        let result = CacheRead::try_from(entry);
+        assert!(result.is_err());
+        let error = result.err().unwrap();
+        assert!(error.downcast_ref::<zip::result::ZipError>().is_some());
+
+        drop(storage);
+        util::block_on(&runtime, server).unwrap().unwrap();
+    }
+
+    #[test_case::test_case(true; "initialization_error")]
+    #[test_case::test_case(false; "normal_miss")]
+    fn ipc_disk_path_lookup_outcomes_reach_service_stats(initialization_error: bool) {
+        let (f, runtime, mut service, compile) = rustc_miss_fixture();
+        if initialization_error {
+            std::fs::write(f.tempdir.path().join("cache"), b"not a directory").unwrap();
+        }
+        let (storage, server) = connect_ipc_storage(&runtime, service.storage.clone());
+        service.storage = Arc::new(storage);
+
+        let (response, finished, _) =
+            util::block_on(&runtime, service.compile_direct(compile, &mut Vec::new())).unwrap();
+        assert!(matches!(response, CompileResponse::CompileStarted));
+        assert_eq!(finished.unwrap().output.code(), Some(0));
+        assert_eq!(
+            std::fs::read(f.tempdir.path().join("libdep.rlib")).unwrap(),
+            b"rlib"
+        );
+        let stats = util::block_on(&runtime, service.take_stats());
+        assert_eq!(stats.cache_read_errors, u64::from(initialization_error));
+        assert_eq!(stats.cache_misses.all(), 1);
+        assert_eq!(stats.cache_hits.all(), 0);
+        assert_eq!(stats.cache_timeouts, 0);
+        assert_eq!(stats.compile_fails, 0);
+        assert_eq!(stats.cache_writes, u64::from(!initialization_error));
+        assert_eq!(stats.cache_write_errors, u64::from(initialization_error));
+
+        drop(service);
+        util::block_on(&runtime, server).unwrap().unwrap();
+    }
+
+    #[test_case::test_case(true, false; "daemon_read_error")]
+    #[test_case::test_case(false, false; "daemon_normal_miss")]
+    #[test_case::test_case(true, true; "client_side_read_error")]
+    #[test_case::test_case(false, true; "client_side_normal_miss")]
+    fn cache_lookup_outcomes_preserve_service_stats(read_error: bool, client_side: bool) {
+        use crate::cache::Cache;
+        use crate::test::mock_storage::MockStorage;
+
+        let (f, runtime, mut service, compile) = rustc_miss_fixture();
+        let storage = Arc::new(MockStorage::new(None, false));
+        storage.next_get(if read_error {
+            Err(anyhow!("cache lookup failed"))
+        } else {
+            Ok(Cache::Miss)
+        });
+        service.storage = storage;
+
+        let (finished, stats) = if client_side {
+            let (response, finished, _) =
+                util::block_on(&runtime, service.compile_direct(compile, &mut Vec::new())).unwrap();
+            assert!(matches!(response, CompileResponse::CompileStarted));
+            (
+                finished.expect("compile started"),
+                util::block_on(&runtime, service.take_stats()),
+            )
+        } else {
+            let (_, finished) = compile_body(&runtime, &service, compile);
+            (
+                finished,
+                util::block_on(&runtime, service.get_info()).unwrap().stats,
+            )
+        };
+
+        assert_eq!(finished.output.code(), Some(0));
+        assert_eq!(
+            std::fs::read(f.tempdir.path().join("libdep.rlib")).unwrap(),
+            b"rlib"
+        );
+        assert_eq!(service.creator.lock().unwrap().children.len(), 0);
+        assert_eq!(stats.requests_executed, 1);
+        assert_eq!(stats.cache_read_errors, u64::from(read_error));
+        assert_eq!(stats.cache_misses.all(), 1);
+        assert_eq!(stats.cache_misses.get("Rust"), Some(&1));
+        assert_eq!(stats.compilations, 1);
+        assert_eq!(stats.cache_hits.all(), 0);
+        assert_eq!(stats.cache_timeouts, 0);
+        assert_eq!(stats.compile_fails, 0);
+        assert_eq!(stats.cache_writes, 1);
+        assert_eq!(stats.cache_write_errors, 0);
     }
 
     #[test]

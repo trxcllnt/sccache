@@ -3534,8 +3534,9 @@ mod test {
                 list_headers(&cwd, args)
             });
         }
-        let (dependencies, _) = single_threaded_runtime()
-            .block_on(generate_dependencies(
+        let (dependencies, _) = crate::util::block_on(
+            &single_threaded_runtime(),
+            generate_dependencies(
                 &creator,
                 Path::new("cc"),
                 &parsed_args,
@@ -3543,8 +3544,9 @@ mod test {
                 &[],
                 kind,
                 false,
-            ))
-            .unwrap();
+            ),
+        )
+        .unwrap();
         let seen = seen.lock().unwrap().clone();
         (dependencies, seen)
     }

@@ -69,7 +69,7 @@ impl IpcStorage {
 #[async_trait]
 impl Storage for IpcStorage {
     async fn get(&self, key: &str) -> Result<Cache<opendal::Buffer>> {
-        match self.get_path(key).await {
+        match self.get_path(key).await? {
             GetPathResult::Found(path) => {
                 let file = std::fs::File::open(&path).with_context(|| {
                     format!("[IpcStorage::get({key:?})]: open {}", path.display())
@@ -117,11 +117,14 @@ impl Storage for IpcStorage {
     /// If the entry is successfully found in the cache, return true.
     /// If an error occurs, or the entry is not found in the cache, return false.
     async fn has(&self, key: &str) -> bool {
-        matches!(self.get_path(key).await, GetPathResult::Found(_))
+        matches!(
+            self.get_path(key).await.unwrap_or(GetPathResult::Miss),
+            GetPathResult::Found(_)
+        )
     }
 
     async fn size(&self, key: &str) -> Result<u64> {
-        match self.get_path(key).await {
+        match self.get_path(key).await? {
             GetPathResult::Found(path) => std::fs::metadata(path)
                 .map(|meta| meta.len())
                 .map_err(Into::into),
@@ -129,15 +132,16 @@ impl Storage for IpcStorage {
         }
     }
 
-    async fn get_path(&self, key: &str) -> GetPathResult {
-        match self
+    async fn get_path(&self, key: &str) -> Result<GetPathResult> {
+        let resp = self
             .rpc(Request::StorageGetPath {
                 key: key.to_owned(),
             })
-            .await
-        {
-            Ok(Response::StorageGetPath(result)) => result,
-            _ => GetPathResult::Unsupported,
+            .await?;
+        match resp {
+            Response::StorageGetPath(result) => Ok(result),
+            Response::StorageReadError(e) => bail!("IpcStorage::get_path: daemon error: {e}"),
+            other => bail!("IpcStorage::get_path: unexpected response: {other:?}"),
         }
     }
 

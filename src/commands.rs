@@ -790,7 +790,7 @@ where
     let exe_path = crate::util::which_in(exe.as_os_str(), path.as_deref(), cwd)?;
     let conn = Arc::new(std::sync::Mutex::new(conn));
     let storage = IpcStorage::connect(conn.clone())?;
-    let cache_mode = runtime.block_on(storage.check())?;
+    let cache_mode = util::block_on(runtime, storage.check())?;
     let (tx, _rx) = futures::channel::mpsc::channel(1);
     let (_, info) = server::WaitUntilZero::new();
     let service = server::SccacheService::<C>::new(
@@ -1170,11 +1170,14 @@ pub fn run_command(cmd: Command) -> Result<i32> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::jobserver::Client;
-    use crate::mock_command::{
-        CommandCreator, ExitStatusValue, MockChild, MockCommandCreator, exit_status,
+    use crate::{
+        jobserver::Client,
+        mock_command::{
+            CommandCreator, ExitStatusValue, MockChild, MockCommandCreator, exit_status,
+        },
+        net::Connection,
+        util,
     };
-    use crate::net::Connection;
     use std::sync::{Arc, Mutex};
 
     fn make_runtime() -> Runtime {
@@ -1187,9 +1190,7 @@ mod test {
     #[test]
     fn stats_output_serializes_effective_cache_mode() {
         let runtime = make_runtime();
-        let info = runtime
-            .block_on(ServerInfo::new(ServerStats::default(), None))
-            .unwrap();
+        let info = util::block_on(&runtime, ServerInfo::new(ServerStats::default(), None)).unwrap();
         let output = serde_json::to_value(StatsOutput {
             info: &info,
             effective_cache_mode: Some(CacheMode::ReadOnly),

@@ -1196,7 +1196,9 @@ impl<'a> CacheLookup<'a> {
                     "[{out_pretty}]: Cache hit in {}",
                     fmt_duration_as_secs(&duration)
                 );
-                let mut entry = CacheRead::try_from(entry)?;
+                let Ok(mut entry) = CacheRead::try_from(entry) else {
+                    return Ok(CacheLookupResult::Miss(MissType::CacheReadError));
+                };
                 let stdout = entry.get_stdout();
                 let stderr = entry.get_stderr();
                 match entry.extract_objects(outputs.clone(), runtime).await {
@@ -4987,23 +4989,22 @@ LLVM version: 6.0",
             CompilerArguments::Ok(h) => h,
             o => panic!("Bad result from parse_arguments: {:?}", o),
         };
-        let (cached, res) = runtime
-            .block_on(async {
-                hasher
-                    .get_cached_or_compile(
-                        &service,
-                        Some(dist_client.clone()),
-                        creator.clone(),
-                        arguments.clone(),
-                        cwd.to_path_buf(),
-                        vec![],
-                        CacheControl::Default,
-                        pool.clone(),
-                        pending.increment(),
-                    )
-                    .await
-            })
-            .unwrap();
+        let (cached, res) = crate::util::block_on(&runtime, async {
+            hasher
+                .get_cached_or_compile(
+                    &service,
+                    Some(dist_client.clone()),
+                    creator.clone(),
+                    arguments.clone(),
+                    cwd.to_path_buf(),
+                    vec![],
+                    CacheControl::Default,
+                    pool.clone(),
+                    pending.increment(),
+                )
+                .await
+        })
+        .unwrap();
         match cached {
             CompileResult::CompileFailed(DistType::Ok(_), _) => {}
             _ => panic!("Unexpected compile result: {:?}", cached),

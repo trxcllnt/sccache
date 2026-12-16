@@ -24,7 +24,7 @@
 use divan::{Bencher, black_box};
 use sccache::cache::{CacheRead, CacheWrite};
 use sccache::lru_disk_cache::LruCache;
-use sccache::util::{Digest, TimeMacroFinder, strip_basedirs};
+use sccache::util::{Digest, TimeMacroFinder, block_on, strip_basedirs};
 use std::io::Cursor;
 
 // =============================================================================
@@ -98,7 +98,7 @@ fn hash_large_data(bencher: Bencher) {
     let rt = single_threaded_runtime();
 
     bencher.bench_local(|| {
-        rt.block_on(async {
+        block_on(&rt, async {
             let cursor = Cursor::new(black_box(&data));
             let cursor = futures::io::AllowStdIo::new(cursor);
             black_box(Digest::new().with_reader(cursor).await.unwrap())
@@ -127,7 +127,7 @@ fn time_macro_finder_no_macros(bencher: Bencher) {
     let rt = single_threaded_runtime();
 
     bencher.bench_local(|| {
-        rt.block_on(async {
+        block_on(&rt, async {
             let cursor = Cursor::new(black_box(&data));
             let cursor = futures::io::AllowStdIo::new(cursor);
             black_box(
@@ -160,7 +160,7 @@ fn time_macro_finder_with_macros(bencher: Bencher) {
     let rt = single_threaded_runtime();
 
     bencher.bench_local(|| {
-        rt.block_on(async {
+        block_on(&rt, async {
             let cursor = Cursor::new(black_box(&data));
             let cursor = futures::io::AllowStdIo::new(cursor);
             black_box(
@@ -551,7 +551,7 @@ fn hash_header_file(bencher: Bencher) {
     let rt = single_threaded_runtime();
 
     bencher.bench(|| {
-        rt.block_on(async {
+        block_on(&rt, async {
             let cursor = Cursor::new(black_box(&header_content));
             let cursor = futures::io::AllowStdIo::new(cursor);
             black_box(Digest::new().with_reader(cursor).await.unwrap())
@@ -584,7 +584,7 @@ fn hash_multiple_files(bencher: Bencher) {
     let rt = single_threaded_runtime();
 
     bencher.bench(|| {
-        rt.block_on(async {
+        block_on(&rt, async {
             for file_data in &files {
                 let cursor = Cursor::new(black_box(file_data));
                 let cursor = futures::io::AllowStdIo::new(cursor);

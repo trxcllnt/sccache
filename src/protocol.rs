@@ -25,7 +25,7 @@ pub enum Request {
     /// One-shot handshake: client requests cache metadata from the daemon.
     StorageHandshake,
     /// Fetch the filesystem path of the cached entry for `key`.
-    /// Returns `None` if the backend does not support direct file access or the key is absent.
+    /// Reports a missing key, unsupported direct file access, or a lookup error.
     StorageGetPath {
         key: String,
     },
@@ -83,6 +83,10 @@ pub enum Response {
     ///
     /// Currently only `.rmeta` notifications are sent (for Cargo pipelining).
     ArtifactNotification(Vec<u8>),
+
+    // Append new variants to preserve bincode's existing response discriminants.
+    /// A failed `StorageGetPath` or `StorageGetRaw` lookup.
+    StorageReadError(String),
 }
 
 /// Possible responses from the server for a `Compile` request.
@@ -127,4 +131,81 @@ pub struct StorageHandshakeInfo {
     pub basedirs: Vec<Vec<u8>>,
     pub cache_mode: String,
     pub max_size: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::util::bincode_serialize;
+
+    use super::*;
+
+    // Freeze the schema before StorageReadError to exercise mixed-build replies.
+    #[derive(Serialize, Deserialize, Debug)]
+    enum LegacyResponse {
+        Compile(CompileResponse),
+        ZeroStats,
+        Stats(Box<ServerInfo>),
+        DistStatus(DistInfo),
+        ShuttingDown(Box<ServerInfo>),
+        CompileFinished(CompileFinished),
+        StorageHandshake(StorageHandshakeInfo),
+        StorageGetPath(GetPathResult),
+        StorageDelPath(Result<(), String>),
+        StorageGetRaw(Option<Vec<u8>>),
+        StoragePutRaw(Result<(), String>),
+        RecordStats,
+        ArtifactNotification(Vec<u8>),
+    }
+
+    #[test]
+    fn storage_raw_replies_preserve_legacy_hits_and_misses() {
+        for expected in [None, Some(vec![1, 2, 3])] {
+            let old = bincode_serialize(&LegacyResponse::StorageGetRaw(expected.clone())).unwrap();
+            let new = bincode_serialize(&Response::StorageGetRaw(expected.clone())).unwrap();
+            assert_eq!(old, new);
+
+            let LegacyResponse::StorageGetRaw(actual) = bincode::deserialize(&new).unwrap() else {
+                panic!("expected a legacy raw lookup reply");
+            };
+            assert_eq!(actual, expected);
+            let Response::StorageGetRaw(actual) = bincode::deserialize(&old).unwrap() else {
+                panic!("expected a raw lookup reply");
+            };
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn storage_path_replies_preserve_legacy_outcomes() {
+        for expected in [
+            GetPathResult::Found("cache.zip".into()),
+            GetPathResult::Miss,
+            GetPathResult::Unsupported,
+        ] {
+            let old = bincode_serialize(&LegacyResponse::StorageGetPath(expected.clone())).unwrap();
+            let new = bincode_serialize(&Response::StorageGetPath(expected.clone())).unwrap();
+            assert_eq!(old, new);
+
+            let LegacyResponse::StorageGetPath(old_client) = bincode::deserialize(&new).unwrap()
+            else {
+                panic!("expected a legacy path lookup reply");
+            };
+            assert_eq!(old_client, expected);
+            let Response::StorageGetPath(new_client) = bincode::deserialize(&old).unwrap() else {
+                panic!("expected a path lookup reply");
+            };
+            assert_eq!(new_client, expected);
+        }
+    }
+
+    #[test]
+    fn storage_read_errors_are_not_legacy_misses() {
+        let bytes =
+            bincode_serialize(&Response::StorageReadError("backend read failed".into())).unwrap();
+        assert!(bincode::deserialize::<LegacyResponse>(&bytes).is_err());
+        let Response::StorageReadError(error) = bincode::deserialize(&bytes).unwrap() else {
+            panic!("expected a storage read error");
+        };
+        assert_eq!(error, "backend read failed");
+    }
 }

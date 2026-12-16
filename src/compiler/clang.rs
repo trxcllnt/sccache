@@ -449,8 +449,9 @@ mod test {
                 list_headers(&cwd, args)
             });
         }
-        let (dependencies, _) = single_threaded_runtime()
-            .block_on(generate_dependencies(
+        let (dependencies, _) = crate::util::block_on(
+            &single_threaded_runtime(),
+            generate_dependencies(
                 &creator,
                 Path::new("clang"),
                 &parsed_args,
@@ -458,8 +459,9 @@ mod test {
                 &[],
                 CCompilerKind::Clang,
                 false,
-            ))
-            .unwrap();
+            ),
+        )
+        .unwrap();
         let seen = seen.lock().unwrap().clone();
         let depfile = std::fs::read_to_string(cwd.join("foo.d")).ok();
         (dependencies, seen, depfile)

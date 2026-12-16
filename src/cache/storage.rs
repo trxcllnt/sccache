@@ -26,7 +26,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use super::cache_io::*;
 
 /// Result of [`Storage::get_path`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GetPathResult {
     /// Cache hit: the entry lives at this filesystem path.
     Found(PathBuf),
@@ -108,8 +108,8 @@ pub trait Storage: Send + Sync {
 
     /// Return the filesystem path of the cached entry for `key`.
     /// Default impl returns [`GetPathResult::Unsupported`].
-    async fn get_path(&self, _key: &str) -> GetPathResult {
-        GetPathResult::Unsupported
+    async fn get_path(&self, _key: &str) -> Result<GetPathResult> {
+        Ok(GetPathResult::Unsupported)
     }
 }
 

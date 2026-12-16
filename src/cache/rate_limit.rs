@@ -159,7 +159,7 @@ impl Storage for RateLimitStorage {
         self.inner.basedirs()
     }
 
-    async fn get_path(&self, key: &str) -> GetPathResult {
+    async fn get_path(&self, key: &str) -> Result<GetPathResult> {
         self.inner.get_path(key).await
     }
 }

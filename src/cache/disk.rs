@@ -206,14 +206,11 @@ impl Storage for DiskCache {
         Ok(start.elapsed())
     }
 
-    async fn get_path(&self, key: &str) -> GetPathResult {
-        self.lru
-            .lock()
-            .await
-            .get_or_init()
-            .ok()
-            .and_then(|lru| lru.get_abs_path(key))
-            .map_or_else(|| GetPathResult::Miss, GetPathResult::Found)
+    async fn get_path(&self, key: &str) -> Result<GetPathResult> {
+        self.lru.lock().await.get_or_init().map(|lru| {
+            lru.get_abs_path(key)
+                .map_or_else(|| GetPathResult::Miss, GetPathResult::Found)
+        })
     }
 
     async fn size(&self, key: &str) -> Result<u64> {
@@ -268,7 +265,7 @@ impl From<&config::cache::Disk> for Arc<dyn Storage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lru_disk_cache::normalize_key;
+    use crate::{lru_disk_cache::normalize_key, util};
 
     #[test]
     fn test_disk_cache_type_name() {
@@ -300,9 +297,7 @@ mod tests {
             .build()
             .unwrap();
         let writer = disk_cache(dir.path(), CacheMode::ReadWrite);
-        runtime
-            .block_on(writer.put(KEY, Default::default()))
-            .unwrap();
+        util::block_on(&runtime, writer.put(KEY, Default::default())).unwrap();
         let entry = dir.path().join(normalize_key(KEY));
         let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
         filetime::set_file_times(&entry, old, old).unwrap();
@@ -331,7 +326,7 @@ mod tests {
     #[test]
     fn test_read_only_get_leaves_entry_untouched() {
         let f = read_only_fixture();
-        let hit = f.runtime.block_on(f.reader().get(KEY)).unwrap();
+        let hit = util::block_on(&f.runtime, f.reader().get(KEY)).unwrap();
         assert!(matches!(hit, Cache::Hit(_)));
         f.assert_untouched();
     }
