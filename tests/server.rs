@@ -259,3 +259,31 @@ fn test_s3_invalid_args() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_clap_output_and_exit_codes() {
+    let client = SccacheClient::new_no_cfg();
+
+    client
+        .cmd()
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr("");
+
+    client
+        .cmd()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Usage:"));
+
+    client
+        .cmd()
+        .arg("--no-such-option")
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("--no-such-option"));
+}
