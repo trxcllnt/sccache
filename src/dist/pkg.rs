@@ -23,7 +23,7 @@ use is_executable::IsExecutable;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    io::{self, Write},
+    io::Write,
     path::{Component, Path, PathBuf},
     process, str,
     sync::Arc,
@@ -437,33 +437,6 @@ pub fn tar_safe_path<P: AsRef<Path>>(path: P) -> PathBuf {
     }
 
     final_path
-}
-
-pub fn make_tar_header<P: AsRef<Path>>(src: P, dst: P) -> io::Result<(tar::Header, PathBuf)> {
-    let src = src.as_ref();
-    let metadata_res = fs::metadata(src);
-
-    let mut file_header = tar::Header::new_ustar();
-    // TODO: test this works
-    if let Ok(metadata) = metadata_res {
-        // TODO: if the source file is a symlink, I think this does bad things
-        file_header.set_metadata(&metadata);
-    } else {
-        warn!("Couldn't get metadata of file {src:?}, falling back to some defaults");
-        file_header.set_mode(0o644);
-        file_header.set_uid(0);
-        file_header.set_gid(0);
-        file_header.set_mtime(0);
-        file_header
-            .set_device_major(0)
-            .expect("expected a ustar header");
-        file_header
-            .set_device_minor(0)
-            .expect("expected a ustar header");
-        file_header.set_entry_type(tar::EntryType::file());
-    }
-
-    Ok((file_header, tar_safe_path(dst)))
 }
 
 // The dynamic linker is the only thing that truly knows how dynamic libraries will be
