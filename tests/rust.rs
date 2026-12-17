@@ -6,9 +6,9 @@ use anyhow::{Result, bail};
 use assert_cmd::{assert::AssertResult, prelude::*};
 use fs_err as fs;
 use predicates::prelude::*;
-use std::path::{Path, PathBuf};
 use std::{
     ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -698,6 +698,14 @@ fn build_checkout(test_info: &CargoTest, name: &str) -> Result<PathBuf> {
 ///
 /// Returns the checkout's target directory.
 fn cargo_build(test_info: &CargoTest, checkout: &Path) -> Result<PathBuf> {
+    cargo_build_with_env(test_info, checkout, &[])
+}
+
+fn cargo_build_with_env(
+    test_info: &CargoTest,
+    checkout: &Path,
+    env: &[(&str, &OsStr)],
+) -> Result<PathBuf> {
     let target_dir = checkout.join("target");
     test_info
         .cargo()
@@ -706,6 +714,7 @@ fn cargo_build(test_info: &CargoTest, checkout: &Path) -> Result<PathBuf> {
         .args(["build", "--color=never", "--target-dir"])
         .arg(&target_dir)
         .env_remove("CARGO_TARGET_DIR")
+        .envs(env.iter().copied())
         .current_dir(checkout)
         .assert()
         .try_success()?;
@@ -861,6 +870,37 @@ fn test_rust_cargo_basedirs_other_checkout() -> Result<()> {
         dep_info.contains(b.to_str().unwrap()),
         "dep-info does not name checkout b:\n{dep_info}"
     );
+
+    Ok(())
+}
+
+/// `SCCACHE_BASEDIRS` set for each build rather than for the server: each checkout
+/// names only its own root and the second one still hits.
+#[test]
+fn test_rust_cargo_basedirs_from_compile_env() -> Result<()> {
+    let test_info = CargoTest::new();
+    let tempdir = real_tempdir(&test_info)?;
+    let [a, b] = ["a", "b"].map(|name| tempdir.join(name));
+
+    write_out_dir_crate(&a)?;
+    cargo_build_with_env(&test_info, &a, &[("SCCACHE_BASEDIRS", a.as_os_str())])?;
+    test_info.client.zero_stats();
+    write_out_dir_crate(&b)?;
+    cargo_build_with_env(&test_info, &b, &[("SCCACHE_BASEDIRS", b.as_os_str())])?;
+
+    test_info
+        .show_stats()?
+        .try_stdout(
+            predicates::str::contains(
+                r#""cache_hits":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
+            )
+            .from_utf8(),
+        )?
+        .try_stdout(
+            predicates::str::contains(r#""cache_misses":{"counts":{},"adv_counts":{}}"#)
+                .from_utf8(),
+        )?
+        .try_success()?;
 
     Ok(())
 }

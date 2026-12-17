@@ -19,7 +19,7 @@ use crate::{
         CompilerProxy, DistType, Language, MissType, NO_CRATE_TYPE_PASSED, compiler_info_args,
         get_compiler_info,
     },
-    config::{CacheMode, ClientConfig},
+    config::{CacheMode, ClientConfig, client::compile_basedirs},
     dist,
     errors::*,
     jobserver,
@@ -1722,7 +1722,8 @@ where
         pending: SccacheGaugeIncrement,
     ) -> SccacheResponse {
         // Check that we can handle this compiler with the provided commandline.
-        match compiler.parse_arguments(&cmd, &cwd, &env_vars, self.storage.basedirs()) {
+        let basedirs = compile_basedirs(&env_vars, self.storage.basedirs()).into_owned();
+        match compiler.parse_arguments(&cmd, &cwd, &env_vars, &basedirs) {
             CompilerArguments::Ok(hasher) => {
                 let body = if compiler.kind() == CompilerKind::Rust {
                     // Only rustc emits artifact notifications,
@@ -1732,7 +1733,9 @@ where
                     me.notification_tx = Some(tx);
                     let finished = util::spawn_on(
                         &self.rt,
-                        me.start_compile_task(compiler, hasher, cmd, cwd, env_vars, pending),
+                        me.start_compile_task(
+                            compiler, hasher, cmd, cwd, env_vars, basedirs, pending,
+                        ),
                     );
                     rx.map(|chunk| Ok(Response::ArtifactNotification(chunk)))
                         .chain(futures::stream::once(async move {
@@ -1742,7 +1745,9 @@ where
                 } else {
                     futures::stream::once(
                         self.clone()
-                            .start_compile_task(compiler, hasher, cmd, cwd, env_vars, pending)
+                            .start_compile_task(
+                                compiler, hasher, cmd, cwd, env_vars, basedirs, pending,
+                            )
                             .map_ok(Response::CompileFinished),
                     )
                     .boxed()
@@ -1774,6 +1779,7 @@ where
     /// Given compiler arguments `arguments`, look up
     /// a compile result in the cache or execute the compilation and store
     /// the result in the cache.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_compile_task(
         self,
         compiler: Box<dyn Compiler<C>>,
@@ -1781,6 +1787,7 @@ where
         arguments: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
+        basedirs: Vec<Vec<u8>>,
         pending: SccacheGaugeIncrement,
     ) -> Result<CompileFinished> {
         self.stats.lock().await.requests_executed += 1;
@@ -1819,6 +1826,7 @@ where
                             arguments,
                             cwd,
                             env_vars,
+                            basedirs,
                             cache_control,
                             me.rt.clone(),
                             pending,

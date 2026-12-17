@@ -145,11 +145,23 @@ pub use self::path_transform::PathTransformer;
 #[cfg(feature = "dist-client")]
 pub mod pkg;
 #[cfg(not(feature = "dist-client"))]
-mod pkg {
-    pub trait ToolchainPackager {}
-    pub trait ArchivePackager {}
-    #[allow(dead_code)]
-    pub trait InputsPackager {}
+pub mod pkg {
+    pub trait ToolchainPackager: Send + Sync {}
+    pub trait ArchivePackager: Send + Sync {}
+    pub trait InputsPackager: Send {}
+
+    use async_trait::async_trait;
+
+    // Distributed client, but an unsupported platform for toolchain packaging so
+    // create a failing implementation that will conflict with any others.
+    #[async_trait]
+    impl<T: Send + Sync> ToolchainPackager for T {}
+
+    #[async_trait]
+    impl<T: Send + Sync> ArchivePackager for T {}
+
+    #[async_trait]
+    impl<T: Send> InputsPackager for T {}
 }
 
 mod path_transform {

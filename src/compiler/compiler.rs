@@ -14,7 +14,7 @@
 // limitations under the License.
 
 #[cfg(feature = "dist-client")]
-use crate::{cache::UnexpectedFileSize, dist::pkg, lru_disk_cache};
+use crate::{cache::UnexpectedFileSize, lru_disk_cache};
 
 use crate::{
     cache::{Cache, CacheRead, CacheWrite, DecompressionFailure, FileObjectSource, Storage},
@@ -35,7 +35,8 @@ use crate::{
         tasking_vx::TaskingVX,
         tileiras::Tileiras,
     },
-    counted_array, dist,
+    counted_array,
+    dist::{self, pkg},
     errors::*,
     mock_command::{CommandCreatorSync, ProcessOutput, RunCommand},
     server,
@@ -582,11 +583,9 @@ impl CompilerKind {
     }
 }
 
-#[cfg(feature = "dist-client")]
 pub type DistPackagers = (
     Box<dyn pkg::InputsPackager>,
     Box<dyn pkg::ToolchainPackager>,
-    Box<dyn OutputsRewriter>,
 );
 
 enum CacheLookupResult {
@@ -652,6 +651,7 @@ impl<T: CommandCreatorSync> Clone for Box<dyn CompilerProxy<T>> {
 }
 
 pub struct GenerateHashKeyArgs<'a, T: CommandCreatorSync> {
+    pub basedirs: Vec<Vec<u8>>,
     pub cache_control: CacheControl,
     pub creator: &'a T,
     pub cwd: &'a Path,
@@ -659,6 +659,25 @@ pub struct GenerateHashKeyArgs<'a, T: CommandCreatorSync> {
     pub runtime: &'a tokio::runtime::Handle,
     pub service: &'a server::SccacheService<T>,
     pub dist_compile: bool,
+}
+
+impl<'a, T: CommandCreatorSync> GenerateHashKeyArgs<'a, T> {
+    pub fn default_from_refs(
+        creator: &'a T,
+        runtime: &'a tokio::runtime::Handle,
+        service: &'a server::SccacheService<T>,
+    ) -> Self {
+        Self {
+            basedirs: Vec::with_capacity(0),
+            cache_control: CacheControl::Default,
+            creator,
+            cwd: Path::new("."),
+            env_vars: &[],
+            runtime,
+            service,
+            dist_compile: false,
+        }
+    }
 }
 
 /// An interface to a compiler for hash key generation, the result of
@@ -709,6 +728,7 @@ impl<T: CommandCreatorSync> dyn CompilerHasher<T> {
         arguments: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
+        basedirs: Vec<Vec<u8>>,
         cache_control: CacheControl,
         runtime: tokio::runtime::Handle,
         pending: crate::server::SccacheGaugeIncrement,
@@ -750,6 +770,7 @@ impl<T: CommandCreatorSync> dyn CompilerHasher<T> {
 
         let hash_result = self
             .generate_hash_key(GenerateHashKeyArgs {
+                basedirs,
                 cache_control,
                 creator: &creator,
                 cwd: cwd.as_path(),
@@ -1098,18 +1119,21 @@ where
             ..
         } = self;
 
+        let save_outputs_as_job_input = compilation.save_outputs_as_job_input();
+
         let (compile_cmd, dist_compile_cmd, cacheable) = compilation
             .generate_compile_commands()
             .context("Failed to generate compile commands")?;
 
         let dist = dist_client.and_then(|dist_client| {
-            dist_compile_cmd.map(|dist_compile_cmd| DistCompile {
+            dist_compile_cmd.map(|(dist_compile_cmd, packagers)| DistCompile {
                 cache_control: dist_cache_control,
-                compilation,
                 dist_client,
                 dist_compile_cmd,
                 out_pretty: out_pretty.clone(),
+                packagers,
                 path_transformer: Default::default(),
+                save_outputs_as_job_input,
                 weak_toolchain_key,
             })
         });
@@ -1236,7 +1260,7 @@ impl<'a> CacheLookup<'a> {
 
 struct Compile<'a, T: CommandCreatorSync> {
     command_creator: &'a T,
-    dist: Option<DistCompile<T>>,
+    dist: Option<DistCompile>,
     hash_key: String,
     local: LocalCompile<T>,
     out_pretty: String,
@@ -1385,29 +1409,30 @@ struct LocalCompile<T: CommandCreatorSync> {
     outputs: Vec<FileObjectSource>,
 }
 
-struct DistCompile<T: CommandCreatorSync> {
+struct DistCompile {
     cache_control: CacheControl,
-    compilation: Box<dyn Compilation<T>>,
     dist_client: Arc<dyn dist::Client>,
     dist_compile_cmd: dist::CompileCommand,
     out_pretty: String,
     #[cfg(feature = "dist-client")]
     path_transformer: dist::PathTransformer,
+    packagers: DistPackagers,
+    save_outputs_as_job_input: bool,
     weak_toolchain_key: String,
 }
 
 #[cfg(feature = "dist-client")]
-impl<T> DistCompile<T>
-where
-    T: CommandCreatorSync,
-{
-    async fn into_result(
+impl DistCompile {
+    async fn into_result<T>(
         self,
         executable: &Path,
         outputs: &[FileObjectSource],
         service: &server::SccacheService<T>,
         pending: crate::server::SccacheGaugeIncrement,
-    ) -> Result<(DistType, ProcessOutput)> {
+    ) -> Result<(DistType, ProcessOutput)>
+    where
+        T: CommandCreatorSync,
+    {
         use dist::v3::RunJobResponse;
         use itertools::Itertools;
         use std::io;
@@ -1415,22 +1440,20 @@ where
 
         let Self {
             cache_control,
-            compilation,
             dist_client,
             dist_compile_cmd,
             ref out_pretty,
             mut path_transformer,
+            packagers,
+            save_outputs_as_job_input,
             weak_toolchain_key,
             ..
         } = self;
 
         use crate::util::path_to_str;
 
-        let save_outputs_as_job_input = compilation.save_outputs_as_job_input();
+        let (inputs_packager, toolchain_packager) = packagers;
         let mut dist_compile_cmd = dist_compile_cmd.as_dist(&mut path_transformer)?;
-
-        let (inputs_packager, toolchain_packager, outputs_rewriter) =
-            compilation.into_dist_packagers()?;
 
         let (inputs_manifest, hashed_inputs) = {
             trace!("[{out_pretty}]: Hashing dist inputs");
@@ -1446,7 +1469,7 @@ where
 
         trace!("[{out_pretty}]: Identifying dist toolchain for {executable:?}");
 
-        let (dist_toolchain, maybe_dist_compile_executable, packaged_toolchain) = dist_client
+        let (dist_toolchain, maybe_toolchain_exe, packaged_toolchain) = dist_client
             .hash_toolchain(
                 executable,
                 &weak_toolchain_key,
@@ -1455,11 +1478,9 @@ where
             )
             .await?;
 
-        let tc_archive =
-            maybe_dist_compile_executable.map(|(dist_compile_executable, archive_path)| {
-                dist_compile_cmd.executable = dist_compile_executable;
-                archive_path
-            });
+        dist_compile_cmd.executable = maybe_toolchain_exe
+            .map(|(toolchain_exe, _)| toolchain_exe)
+            .unwrap_or(dist_compile_cmd.executable);
 
         let dist_output_paths = outputs
             .iter()
@@ -1845,18 +1866,6 @@ where
 
             let unpack_result = unpack_result.try_collect::<()>().await;
 
-            // Rewrite Rust compilation outputs
-            let unpack_result = unpack_result.and_then(|_| {
-                let output_paths = output_paths.iter().map(|o| o.as_path()).collect::<Vec<_>>();
-                let extra_inputs = tc_archive
-                    .as_ref()
-                    .map(|p| vec![p.as_path()])
-                    .unwrap_or_default();
-                outputs_rewriter
-                    .handle_outputs(&path_transformer, &output_paths, &extra_inputs)
-                    .with_context(|| "Failed to rewrite outputs from compile")
-            });
-
             // Clean up on errors
             if let Err(err) = unpack_result {
                 // Do our best to clean up. We may end up deleting a file that we just wrote over
@@ -1916,18 +1925,15 @@ where
     T: CommandCreatorSync,
 {
     /// Given information about a compiler command, generate a command that can
-    /// execute the compiler.
+    /// execute the compiler and functions that will create the inputs used to
+    /// perform a distributed compilation.
     fn generate_compile_commands(
-        &self,
+        self: Box<Self>,
     ) -> Result<(
         Box<dyn CompileCommand<T>>,
-        Option<dist::CompileCommand>,
+        Option<(dist::CompileCommand, DistPackagers)>,
         Cacheable,
     )>;
-
-    /// Create a function that will create the inputs used to perform a distributed compilation
-    #[cfg(feature = "dist-client")]
-    fn into_dist_packagers(self: Box<Self>) -> Result<DistPackagers>;
 
     fn is_locally_preprocessed(&self) -> bool {
         true
@@ -1942,31 +1948,6 @@ where
     /// Each item is a descriptive (and unique) name of the output paired with
     /// the path where it'll show up.
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a>;
-}
-
-#[cfg(feature = "dist-client")]
-pub trait OutputsRewriter: Send + Sync {
-    /// Perform any post-compilation handling of outputs, given a Vec of the dist_path and local_path
-    fn handle_outputs(
-        &self,
-        path_transformer: &dist::PathTransformer,
-        output_paths: &[&Path],
-        extra_inputs: &[&Path],
-    ) -> Result<()>;
-}
-
-#[cfg(feature = "dist-client")]
-pub struct NoopOutputsRewriter;
-#[cfg(feature = "dist-client")]
-impl OutputsRewriter for NoopOutputsRewriter {
-    fn handle_outputs(
-        &self,
-        _path_transformer: &dist::PathTransformer,
-        _output_paths: &[&Path],
-        _extra_inputs: &[&Path],
-    ) -> Result<()> {
-        Ok(())
-    }
 }
 
 /// Result of generating a hash from a compiler command.
@@ -2125,9 +2106,10 @@ pub enum Cacheable {
 }
 
 /// Control of caching behavior.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum CacheControl {
     /// Default caching behavior.
+    #[default]
     Default,
     /// Do not cache the results of the compilation.
     ForceNoCache,
@@ -3776,13 +3758,8 @@ LLVM version: 6.0",
                 };
                 hasher
                     .generate_hash_key(GenerateHashKeyArgs {
-                        cache_control: CacheControl::Default,
-                        creator: &creator,
                         cwd,
-                        env_vars: &[],
-                        runtime: pool,
-                        service: &service,
-                        dist_compile: false,
+                        ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
                     })
                     .wait()
                     .unwrap()
@@ -3848,13 +3825,8 @@ LLVM version: 6.0",
             };
             hasher
                 .generate_hash_key(GenerateHashKeyArgs {
-                    cache_control: CacheControl::Default,
-                    creator: &creator,
                     cwd,
-                    env_vars: &[],
-                    runtime: pool,
-                    service: &service,
-                    dist_compile: false,
+                    ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
                 })
                 .wait()
                 .unwrap()
@@ -3924,13 +3896,8 @@ LLVM version: 6.0",
             };
             hasher
                 .generate_hash_key(GenerateHashKeyArgs {
-                    cache_control: CacheControl::Default,
-                    creator: &creator,
                     cwd,
-                    env_vars: &[],
-                    runtime: pool,
-                    service: &service,
-                    dist_compile: false,
+                    ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
                 })
                 .wait()
                 .unwrap()
@@ -4021,13 +3988,8 @@ LLVM version: 6.0",
                 };
                 hasher
                     .generate_hash_key(GenerateHashKeyArgs {
-                        cache_control: CacheControl::Default,
-                        creator: &creator,
                         cwd,
-                        env_vars: &[],
-                        runtime: pool,
-                        service: &service,
-                        dist_compile: false,
+                        ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
                     })
                     .wait()
                     .unwrap()
@@ -4086,13 +4048,8 @@ LLVM version: 6.0",
                 };
                 hasher
                     .generate_hash_key(GenerateHashKeyArgs {
-                        cache_control: CacheControl::Default,
-                        creator: &creator,
                         cwd,
-                        env_vars: &[],
-                        runtime: pool,
-                        service: &service,
-                        dist_compile: false,
+                        ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
                     })
                     .wait()
                     .unwrap()
@@ -4238,6 +4195,7 @@ LLVM version: 6.0",
                     arguments.clone(),
                     cwd.to_path_buf(),
                     vec![],
+                    vec![],
                     CacheControl::Default,
                     pool.clone(),
                     pending.increment(),
@@ -4273,6 +4231,7 @@ LLVM version: 6.0",
                     creator,
                     arguments,
                     cwd.to_path_buf(),
+                    vec![],
                     vec![],
                     CacheControl::Default,
                     pool,
@@ -4388,6 +4347,7 @@ LLVM version: 6.0",
                     arguments.clone(),
                     cwd.to_path_buf(),
                     vec![],
+                    vec![],
                     CacheControl::Default,
                     pool.clone(),
                     pending.increment(),
@@ -4429,6 +4389,7 @@ LLVM version: 6.0",
                     creator,
                     arguments,
                     cwd.to_path_buf(),
+                    vec![],
                     vec![],
                     CacheControl::Default,
                     pool,
@@ -4538,6 +4499,7 @@ LLVM version: 6.0",
                 creator,
                 arguments.clone(),
                 cwd.to_path_buf(),
+                vec![],
                 vec![],
                 CacheControl::Default,
                 pool,
@@ -4662,6 +4624,7 @@ LLVM version: 6.0",
                 arguments.clone(),
                 cwd.to_path_buf(),
                 vec![],
+                vec![],
                 CacheControl::Default,
                 pool,
                 pending.increment(),
@@ -4780,6 +4743,7 @@ LLVM version: 6.0",
                     arguments.clone(),
                     cwd.to_path_buf(),
                     vec![],
+                    vec![],
                     CacheControl::Default,
                     pool.clone(),
                     pending.increment(),
@@ -4811,6 +4775,7 @@ LLVM version: 6.0",
                 creator,
                 arguments,
                 cwd.to_path_buf(),
+                vec![],
                 vec![],
                 CacheControl::ForceRecache,
                 pool,
@@ -4908,6 +4873,7 @@ LLVM version: 6.0",
                     creator,
                     arguments,
                     cwd.to_path_buf(),
+                    vec![],
                     vec![],
                     CacheControl::Default,
                     pool,
@@ -5017,6 +4983,7 @@ LLVM version: 6.0",
                     creator.clone(),
                     arguments.clone(),
                     cwd.to_path_buf(),
+                    vec![],
                     vec![],
                     CacheControl::Default,
                     pool.clone(),
@@ -5152,6 +5119,7 @@ LLVM version: 6.0",
                     creator.clone(),
                     arguments.clone(),
                     cwd.to_path_buf(),
+                    vec![],
                     vec![],
                     CacheControl::ForceRecache,
                     pool.clone(),

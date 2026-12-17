@@ -15,7 +15,6 @@
 #[cfg(feature = "dist-client")]
 use {
     crate::{
-        compiler::{DistPackagers, NoopOutputsRewriter},
         dist::{JobInput, pkg},
         lru_disk_cache::{LruCache, Meter},
         util::path_to_str,
@@ -35,8 +34,9 @@ use crate::{
     compiler::{
         Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl, Compiler,
         CompilerArguments, CompilerCommand, CompilerHasher, CompilerKind, CompilerProxy,
-        GenerateHashKeyArgs, HashResult, Language, SingleCompileCommand, args::*,
-        c::ArtifactDescriptor,
+        DistPackagers, GenerateHashKeyArgs, HashResult, Language, SingleCompileCommand,
+        args::*,
+        c::{ArtifactDescriptor, compilation_outputs_as_iter},
     },
     counted_array, dist,
     errors::*,
@@ -380,7 +380,7 @@ pub struct ParsedArguments {
 
 /// A struct on which to hang a `Compilation` impl.
 #[derive(Debug, Clone)]
-pub struct RustCompilation {
+pub struct RustCompilation<T: CommandCreatorSync> {
     /// The path to the rustc executable, not the rustup proxy.
     executable: PathBuf,
     /// The host triple for this rustc.
@@ -409,6 +409,7 @@ pub struct RustCompilation {
     cwd: PathBuf,
     /// The environment variables
     env_vars: Vec<(OsString, OsString)>,
+    __: std::marker::PhantomData<T>,
 }
 
 // The selection of crate types for this compilation
@@ -2001,6 +2002,7 @@ where
     async fn generate_hash_key(
         self: Box<Self>,
         GenerateHashKeyArgs {
+            basedirs,
             creator,
             cwd,
             env_vars,
@@ -2016,7 +2018,6 @@ where
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
         let hash_start = time::Instant::now();
         let mut preprocess_duration = time::Duration::default();
-        let basedirs = service.storage.basedirs();
         // Keep the incremental directory out of the key, and out of the dep-info and
         // file-names runs so they don't touch it.
         let incremental = self.parsed_args.arguments.iter().any(is_incremental_arg);
@@ -2262,7 +2263,7 @@ where
                     .chain(sortables)
                     .flat_map(|(arg, val)| {
                         iter::once(Cow::Borrowed(arg.as_os_str()))
-                            .chain(val.as_deref().map(|val| strip_basedirs_os(val, basedirs)))
+                            .chain(val.as_deref().map(|val| strip_basedirs_os(val, &basedirs)))
                     })
                     .fold(OsString::new(), |mut a, b| {
                         a.push(b);
@@ -2292,7 +2293,7 @@ where
             //    A crate that bakes a listed env-dep such as `env!("CARGO_MANIFEST_DIR")` into its
             //    outputs must not hit across checkouts. Stripped values start with a NUL, unlike these.
             env_deps.sort();
-            let verbatim = basedirs_verbatim_env_deps(env_vars, basedirs);
+            let verbatim = basedirs_verbatim_env_deps(env_vars, &basedirs);
             for (var, val) in env_deps.iter() {
                 var.hash(&mut HashToDigest { digest: &mut m });
                 let Some(val) = val else {
@@ -2305,7 +2306,7 @@ where
                 if verbatim(var) {
                     val.hash(&mut HashToDigest { digest: &mut m });
                 } else {
-                    strip_basedirs_os(val, basedirs).hash(&mut HashToDigest { digest: &mut m });
+                    strip_basedirs_os(val, &basedirs).hash(&mut HashToDigest { digest: &mut m });
                 }
             }
             let mut env_vars: Vec<_> = env_vars
@@ -2340,10 +2341,10 @@ where
 
                 var.hash(&mut HashToDigest { digest: &mut m });
                 m.update(b"=");
-                strip_basedirs_os(val, basedirs).hash(&mut HashToDigest { digest: &mut m });
+                strip_basedirs_os(val, &basedirs).hash(&mut HashToDigest { digest: &mut m });
             }
             // 9. The cwd of the compile. This will wind up in the rlib.
-            Path::new(&strip_basedirs_os(cwd.as_os_str(), basedirs))
+            Path::new(&strip_basedirs_os(cwd.as_os_str(), &basedirs))
                 .hash(&mut HashToDigest { digest: &mut m });
 
             // 10. The version of the compiler.
@@ -2510,6 +2511,7 @@ where
                     env_vars: env_vars.to_vec(),
                     #[cfg(feature = "dist-client")]
                     rlib_dep_reader: self.rlib_dep_reader.clone(),
+                    __: std::marker::PhantomData::<T> {},
                 }),
                 weak_toolchain_key,
             },
@@ -2534,22 +2536,30 @@ where
     }
 }
 
-impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
+impl<T: CommandCreatorSync> Compilation<T> for RustCompilation<T> {
     fn generate_compile_commands(
-        &self,
+        self: Box<Self>,
     ) -> Result<(
         Box<dyn CompileCommand<T>>,
-        Option<dist::CompileCommand>,
+        Option<(dist::CompileCommand, DistPackagers)>,
         Cacheable,
     )> {
         let RustCompilation {
-            ref executable,
-            ref arguments,
-            ref crate_name,
-            ref cwd,
-            ref env_vars,
-            ref host,
-            ref sysroot,
+            executable,
+            arguments,
+            crate_name,
+            host,
+            env_vars,
+            cwd,
+            sysroot,
+            inputs,
+            outputs,
+            crate_link_paths,
+            crate_types,
+            #[cfg(feature = "dist-client")]
+            target_libdir,
+            #[cfg(feature = "dist-client")]
+            rlib_dep_reader,
             ..
         } = *self;
 
@@ -2557,6 +2567,10 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         #[cfg(not(feature = "dist-client"))]
         {
             let _ = host;
+            let _ = outputs;
+            let _ = crate_link_paths;
+            let _ = crate_types;
+            let _ = inputs;
             let _ = sysroot;
         }
 
@@ -2566,14 +2580,14 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             .collect();
         // The response file lives as long as the command, see `arguments_for_spawn`.
         let (spawn_arguments, response_file) =
-            arguments_for_spawn(executable, &spawn_arguments, COMMAND_LINE_LIMIT)?;
+            arguments_for_spawn(&executable, &spawn_arguments, COMMAND_LINE_LIMIT)?;
 
         let command = SingleCompileCommand {
             arguments: spawn_arguments,
-            cwd: cwd.to_owned(),
-            env_vars: env_vars.to_owned(),
-            executable: executable.to_owned(),
-            out_pretty: crate_name.to_owned(),
+            cwd: cwd.clone(),
+            env_vars: env_vars.clone(),
+            executable: executable.clone(),
+            out_pretty: crate_name.clone(),
             // rustc reads `CARGO_MAKEFLAGS` and runs codegen on a thread pool
             // sized by the jobserver. Without one, every concurrent rustc
             // spawns as many threads as there are CPUs, which is the
@@ -2632,30 +2646,61 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 dist_arguments.push(format!("--target={host}"));
             }
 
-            // Convert the paths of some important environment variables
-            let mut env_vars = dist::osstring_tuples_to_strings(env_vars)?;
-            for (k, v) in env_vars.iter_mut() {
-                if k.as_str() == "TMPDIR" {
-                    // The server will need to find its own tempdir.
-                    *v = String::new();
-                }
-            }
-
             let sysroot_executable = sysroot
                 .join(BINS_DIR)
                 .join("rustc")
                 .with_extension(EXE_EXTENSION);
 
-            let command = dist::CompileCommand {
+            let dist_command = dist::CompileCommand {
                 arguments: dist_arguments,
-                cwd: path_to_str(cwd).ok()?.into_owned(),
-                env_vars,
+                cwd: path_to_str(&cwd).ok()?.into_owned(),
+                env_vars: {
+                    // Convert the paths of some important environment variables
+                    let mut env_vars = dist::osstring_tuples_to_strings(&env_vars)?;
+                    for (k, v) in env_vars.iter_mut() {
+                        if k.as_str() == "TMPDIR" {
+                            // The server will need to find its own tempdir.
+                            *v = String::new();
+                        }
+                    }
+                    env_vars
+                },
                 executable: path_to_str(sysroot_executable).ok()?.into_owned(),
             };
 
-            trace!("[{crate_name}]: dist command: {command}");
+            trace!("[{crate_name}]: dist command: {dist_command}");
+            trace!(
+                "[{crate_name}]: dist inputs: inputs={inputs:?} crate_link_paths={crate_link_paths:?}"
+            );
 
-            Some(command)
+            let inputs_packager = Box::new(RustInputsPackager {
+                env_vars: env_vars.clone(),
+                crate_link_paths,
+                crate_types,
+                inputs,
+                rlib_dep_reader,
+                output_dirs: {
+                    let mut dirs = compilation_outputs_as_iter(outputs.iter(), &cwd)
+                        .map(|obj| obj.dir)
+                        .collect::<Vec<_>>();
+                    dirs.push(cwd);
+                    dirs
+                },
+            });
+
+            let toolchain_packager = Box::new(RustToolchainPackager {
+                env_vars,
+                sysroot,
+                target_libdir,
+            });
+
+            Some((
+                dist_command,
+                (
+                    inputs_packager as Box<dyn pkg::InputsPackager>,
+                    toolchain_packager as Box<dyn pkg::ToolchainPackager>,
+                ),
+            ))
         })();
 
         let command = CompilerCommand::new(WithResponseFile {
@@ -2666,62 +2711,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         Ok((command, dist_command, Cacheable::Yes))
     }
 
-    #[cfg(feature = "dist-client")]
-    fn into_dist_packagers(self: Box<Self>) -> Result<DistPackagers> {
-        let mut output_dirs = <RustCompilation as Compilation<T>>::outputs(&self)
-            .map(|obj| obj.dir)
-            .collect::<Vec<_>>();
-
-        let RustCompilation {
-            cwd,
-            inputs,
-            crate_link_paths,
-            sysroot,
-            target_libdir,
-            crate_types,
-            rlib_dep_reader,
-            env_vars,
-            ..
-        } = *{ self };
-
-        trace!("Dist inputs: inputs={inputs:?} crate_link_paths={crate_link_paths:?}");
-
-        output_dirs.push(cwd);
-
-        let inputs_packager = Box::new(RustInputsPackager {
-            env_vars: env_vars.clone(),
-            crate_link_paths,
-            crate_types,
-            inputs,
-            output_dirs,
-            rlib_dep_reader,
-        });
-        let toolchain_packager = Box::new(RustToolchainPackager {
-            env_vars,
-            sysroot,
-            target_libdir,
-        });
-        let outputs_rewriter = Box::new(NoopOutputsRewriter);
-
-        Ok((inputs_packager, toolchain_packager, outputs_rewriter))
-    }
-
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a> {
-        Box::new(self.outputs.iter().map(|(k, v)| {
-            let dir = self
-                .cwd
-                .join(&v.path)
-                .parent()
-                .unwrap_or(self.cwd.as_path())
-                .to_owned();
-
-            FileObjectSource {
-                key: k.clone(),
-                dir,
-                path: v.path.clone(),
-                optional: v.optional,
-            }
-        }))
+        Box::new(compilation_outputs_as_iter(self.outputs.iter(), &self.cwd))
     }
 }
 
@@ -2991,9 +2982,7 @@ impl pkg::InputsPackager for RustInputsPackager {
                 // we've been able to use a dependency searcher then we can filter down just candidates for that
                 // crate, otherwise we need to send everything.
                 for crate_link_path in crate_link_paths {
-                    package.add_dir(&crate_link_path)?;
-
-                    let dir_entries = match fs::read_dir(crate_link_path) {
+                    let dir_entries = match fs::read_dir(&crate_link_path) {
                         Ok(iter) => iter,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => {
@@ -3042,6 +3031,8 @@ impl pkg::InputsPackager for RustInputsPackager {
                         // This is a lib that may be of interest during compilation
                         package.add_file(&env_vars, path)?;
                     }
+
+                    package.add_dir(crate_link_path)?;
                 }
 
                 // If we're just creating an rlib then the only thing inspected inside dependency rlibs is the
@@ -3483,7 +3474,9 @@ pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
 mod test {
     use super::*;
 
+    use crate::cache::Storage;
     use crate::compiler::*;
+    use crate::config::client::compile_basedirs;
     use crate::mock_command::*;
     use crate::server::SccacheService;
     use crate::test::{mock_storage::MockStorage, utils::*};
@@ -4607,13 +4600,11 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         mock_dep_info(&creator, &["foo.rs", "bar.rs"]);
         mock_file_names(&creator, &["foo.rlib", "foo.a"]);
         let runtime = single_threaded_runtime();
-        let pool = runtime.handle().clone();
+        let pool = runtime.handle();
         let storage = Arc::new(MockStorage::new(None, true));
         let service = SccacheService::mock_with_storage(storage, pool.clone());
         let res = hasher
             .generate_hash_key(GenerateHashKeyArgs {
-                cache_control: CacheControl::Default,
-                creator: &creator,
                 cwd: f.tempdir.path(),
                 env_vars: &[
                     (OsString::from("CARGO_PKG_NAME"), OsString::from("foo")),
@@ -4636,9 +4627,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                         OsString::from("ignored"),
                     ),
                 ],
-                runtime: &pool,
-                service: &service,
-                dist_compile: false,
+                ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
             })
             .wait()
             .unwrap()
@@ -4718,20 +4707,16 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             })
         };
         let runtime = single_threaded_runtime();
-        let pool = runtime.handle().clone();
+        let pool = runtime.handle();
         let creator = new_creator();
         let storage = Arc::new(MockStorage::new(None, false));
         let service = SccacheService::mock_with_storage(storage, pool.clone());
         let key = |env: &str| {
             hasher()
                 .generate_hash_key(GenerateHashKeyArgs {
-                    cache_control: CacheControl::Default,
-                    creator: &creator,
                     cwd: f.tempdir.path(),
                     env_vars: &[(OsString::from("FOO"), OsString::from(env))],
-                    runtime: &pool,
-                    dist_compile: false,
-                    service: &service,
+                    ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
                 })
                 .wait()
                 .unwrap()
@@ -4811,18 +4796,13 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         mock_dep_info(&creator, &["foo.rs"]);
         mock_file_names(&creator, &["libfoo-abc.rlib"]);
         let runtime = single_threaded_runtime();
-        let pool = runtime.handle().clone();
+        let pool = runtime.handle();
         let storage = Arc::new(MockStorage::new(None, false));
         let service = SccacheService::mock_with_storage(storage, pool.clone());
         let res = hasher
             .generate_hash_key(GenerateHashKeyArgs {
-                cache_control: CacheControl::Default,
-                creator: &creator,
                 cwd: f.tempdir.path(),
-                env_vars: &[],
-                runtime: &pool,
-                dist_compile: false,
-                service: &service,
+                ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
             })
             .wait()
             .unwrap()
@@ -4893,18 +4873,13 @@ foo.rs:
             mock_dep_info(&creator, &["foo.rs", "merged.profdata"]);
             mock_file_names(&creator, &["libfoo.rlib"]);
             let runtime = single_threaded_runtime();
-            let pool = runtime.handle().clone();
+            let pool = runtime.handle();
             let storage = Arc::new(MockStorage::new(None, false));
             let service = SccacheService::mock_with_storage(storage, pool.clone());
             let res = hasher
                 .generate_hash_key(GenerateHashKeyArgs {
-                    cache_control: CacheControl::Default,
-                    creator: &creator,
                     cwd: f.tempdir.path(),
-                    env_vars: &[],
-                    runtime: &pool,
-                    dist_compile: false,
-                    service: &service,
+                    ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
                 })
                 .wait()
                 .unwrap()
@@ -5002,19 +4977,18 @@ foo.rs:
         let creator = new_creator();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
+        let basedirs = compile_basedirs(env_vars, storage.basedirs()).into_owned();
         let service = SccacheService::mock_with_storage(Arc::new(storage), pool.clone());
 
         mock_dep_info_with_env(&creator, &["foo.rs"], env_deps);
         mock_file_names(&creator, &["foo.rlib"]);
+
         hasher
             .generate_hash_key(GenerateHashKeyArgs {
-                cache_control: CacheControl::Default,
-                creator: &creator,
                 cwd: f.tempdir.path(),
                 env_vars,
-                runtime: pool,
-                service: &service,
-                dist_compile: false,
+                basedirs,
+                ..GenerateHashKeyArgs::default_from_refs(&creator, pool, &service)
             })
             .wait()
             .unwrap()
@@ -5079,6 +5053,56 @@ foo.rs:
         // A basedir nothing lives under leaves the key as it was.
         let elsewhere = basedir(&std::env::temp_dir().join("sccache-elsewhere"));
         assert_eq!(key(&a, "x", vec![]), key(&a, "x", vec![elsewhere]));
+    }
+
+    /// `SCCACHE_BASEDIRS` in the compile environment replaces the configured basedirs.
+    #[test]
+    fn test_hash_basedirs_from_compile_env() {
+        fn key(f: &TestFixture, env_basedirs: Option<&OsStr>, configured: Vec<Vec<u8>>) -> String {
+            let root = f.tempdir.path();
+            let mut env_vars: Vec<(OsString, OsString)> =
+                vec![("CARGO_MANIFEST_DIR".into(), root.into())];
+            env_vars.extend(env_basedirs.map(|v| ("SCCACHE_BASEDIRS".into(), v.into())));
+            hash_key_with(
+                f,
+                &[
+                    "--emit",
+                    "link",
+                    "foo.rs",
+                    "--out-dir",
+                    "out",
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                ],
+                &env_vars,
+                &[],
+                nothing,
+                MockStorage::new(None, false).with_basedirs(configured),
+            )
+        }
+
+        let a = TestFixture::new();
+        let b = TestFixture::new();
+        let a_root = a.tempdir.path().as_os_str();
+        let b_root = b.tempdir.path().as_os_str();
+        let both = vec![basedir(a.tempdir.path()), basedir(b.tempdir.path())];
+        // Each checkout names only its own root and still shares the key.
+        assert_eq!(key(&a, Some(a_root), vec![]), key(&b, Some(b_root), vec![]));
+        assert_eq!(key(&a, Some(a_root), vec![]), key(&a, None, both.clone()));
+        // An empty value turns the configured basedirs off.
+        assert_ne!(
+            key(&a, Some(OsStr::new("")), both.clone()),
+            key(&b, Some(OsStr::new("")), both.clone())
+        );
+        assert_eq!(
+            key(&a, Some(OsStr::new("")), both.clone()),
+            key(&a, None, vec![])
+        );
+        // A relative path is ignored in favor of the configured basedirs.
+        let relative = Some(OsStr::new("relative"));
+        assert_eq!(key(&a, relative, both.clone()), key(&b, relative, both));
     }
 
     #[test]

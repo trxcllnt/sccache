@@ -677,7 +677,7 @@ fn parse_ldd_output(stdout: &str) -> Vec<PathBuf> {
     )
 )))]
 mod toolchain_imp {
-    use super::{ArchivePackager, ToolchainPackager, dist};
+    use super::{ArchivePackager, InputsPackager, ToolchainPackager, dist};
     use crate::errors::*;
     use async_trait::async_trait;
     use std::sync::Arc;
@@ -690,6 +690,29 @@ mod toolchain_imp {
             self: Box<Self>,
             _: &mut dist::PathTransformer,
         ) -> Result<Arc<dyn ArchivePackager>> {
+            bail!("Automatic packaging not supported on this platform")
+        }
+    }
+
+    #[async_trait]
+    impl<T: Send + Sync> ArchivePackager for T {
+        async fn compute_hash(&self) -> Result<String> {
+            bail!("Automatic packaging not supported on this platform")
+        }
+        fn compress(&self, writer: &mut (dyn Write + Send)) -> Result<()> {
+            bail!("Automatic packaging not supported on this platform")
+        }
+        fn write_tar_gz(&self, writer: &mut (dyn Write + Send)) -> Result<()> {
+            bail!("Automatic packaging not supported on this platform")
+        }
+    }
+
+    #[async_trait]
+    impl<T: Send> InputsPackager for T {
+        async fn describe_inputs(
+            self: Box<Self>,
+            path_transformer: &mut dist::PathTransformer,
+        ) -> Result<(dist::ArchiveContents, BTreeMap<String, JobInput>)> {
             bail!("Automatic packaging not supported on this platform")
         }
     }

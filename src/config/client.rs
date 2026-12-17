@@ -29,6 +29,7 @@ use crate::{
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     fmt,
@@ -367,6 +368,49 @@ impl Basedirs {
     pub fn is_empty(&self) -> bool {
         self.1.as_deref().unwrap_or_default().is_empty()
     }
+    /// Normalize basedirs into the form `strip_basedirs` matches against: absolute,
+    /// without `.` and `..`, with a trailing `/`, and on Windows with forward slashes
+    /// and lowercase.
+    pub fn try_from_iter<I: IntoIterator<Item = PathBuf>>(basedirs: I) -> Result<Basedirs> {
+        basedirs
+            .into_iter()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|orig| {
+                if !orig.is_absolute() {
+                    bail!("Basedir path must be absolute: {orig:?}");
+                }
+
+                let path = crate::util::path_to_str(&orig)?;
+                // Normalize basedir:
+                // remove double separators, cur_dirs, parent_dirs, trailing slashes
+                let path = Utf8TypedPathBuf::from(path.as_ref()).normalize();
+
+                let path = path.as_str().as_bytes();
+
+                #[cfg(not(target_os = "windows"))]
+                let mut path = path.to_vec();
+
+                #[cfg(target_os = "windows")]
+                // normalize windows paths: use slashes and lowercase
+                let mut path = crate::util::normalize_win_path(path);
+
+                // Always add a trailing `/` to basedirs to ensure we only match complete path
+                // components
+                if !matches!(path.last(), Some(b'/')) {
+                    path.push(b'/');
+                }
+
+                Ok((crate::util::bytes_to_path(&path)?.to_path_buf(), path))
+            })
+            // Only take unique paths
+            .try_collect::<_, (BTreeSet<_>, BTreeSet<_>), _>()
+            .map(|(orig, bufs)| {
+                Self(
+                    Some(orig.into_iter().collect()),
+                    Some(bufs.into_iter().collect()),
+                )
+            })
+    }
 }
 
 impl From<Basedirs> for Vec<PathBuf> {
@@ -440,6 +484,12 @@ impl PartialEq<Vec<Vec<u8>>> for Basedirs {
     }
 }
 
+impl<'a> PartialEq<&'a [Vec<u8>]> for Basedirs {
+    fn eq(&self, &rhs: &&'a [Vec<u8>]) -> bool {
+        self.1.as_deref().unwrap_or_default() == rhs
+    }
+}
+
 impl From<Vec<Vec<u8>>> for Basedirs {
     fn from(basedirs: Vec<Vec<u8>>) -> Self {
         Basedirs::try_from(
@@ -498,44 +548,35 @@ impl TryFrom<Vec<PathBuf>> for Basedirs {
     type Error = anyhow::Error;
 
     fn try_from(basedirs: Vec<PathBuf>) -> Result<Self> {
-        basedirs
-            .into_iter()
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(|orig| {
-                if !orig.is_absolute() {
-                    bail!("Basedir path must be absolute: {orig:?}");
-                }
+        Self::try_from_iter(basedirs)
+    }
+}
 
-                let path = crate::util::path_to_str(&orig)?;
-                // Normalize basedir:
-                // remove double separators, cur_dirs, parent_dirs, trailing slashes
-                let path = Utf8TypedPathBuf::from(path.as_ref()).normalize();
-
-                let path = path.as_str().as_bytes();
-
-                #[cfg(not(target_os = "windows"))]
-                let mut path = path.to_vec();
-
-                #[cfg(target_os = "windows")]
-                // normalize windows paths: use slashes and lowercase
-                let mut path = crate::util::normalize_win_path(path);
-
-                // Always add a trailing `/` to basedirs to ensure we only match complete path
-                // components
-                if !matches!(path.last(), Some(b'/')) {
-                    path.push(b'/');
-                }
-
-                Ok((crate::util::bytes_to_path(&path)?.to_path_buf(), path))
-            })
-            // Only take unique paths
-            .try_collect::<_, (BTreeSet<_>, BTreeSet<_>), _>()
-            .map(|(orig, bufs)| {
-                Self(
-                    Some(orig.into_iter().collect()),
-                    Some(bufs.into_iter().collect()),
-                )
-            })
+/// The basedirs for one compile: `SCCACHE_BASEDIRS` from its environment when set,
+/// else the configured ones. An invalid value is ignored.
+pub fn compile_basedirs<'a>(
+    env_vars: &[(OsString, OsString)],
+    configured: &'a [Vec<u8>],
+) -> Cow<'a, [Vec<u8>]> {
+    use crate::util::env_var_name_matches;
+    const VAR: &str = "SCCACHE_BASEDIRS";
+    let Some((_, value)) = env_vars.iter().find(|(k, _)| env_var_name_matches(k, VAR)) else {
+        return Cow::Borrowed(configured);
+    };
+    // let Some(value) = value.to_str() else {
+    //     warn!("Ignoring {VAR}: not valid UTF-8: {value:?}");
+    //     return Cow::Borrowed(configured);
+    // };
+    match Basedirs::try_from_iter(std::env::split_paths(value)) {
+        Ok(basedirs) if basedirs == configured => Cow::Borrowed(configured),
+        Ok(basedirs) => {
+            trace!("Using basedirs from the compile environment: {basedirs}");
+            Cow::Owned(basedirs.into())
+        }
+        Err(e) => {
+            warn!("Ignoring {VAR}={value:?}: {e}");
+            Cow::Borrowed(configured)
+        }
     }
 }
 
@@ -2398,6 +2439,61 @@ mod test {
 
                 Ok(())
             }
+        }
+
+        #[test]
+        fn test_compile_basedirs() {
+            #[cfg(not(target_os = "windows"))]
+            let (value, expected, relative) = (
+                "/env/a:/env/./b/:/env/a",
+                vec![b"/env/a/".to_vec(), b"/env/b/".to_vec()],
+                "/env/a:relative",
+            );
+            #[cfg(target_os = "windows")]
+            let (value, expected, relative) = (
+                "C:\\Env\\A;c:/env/./b/;c:/env/a",
+                vec![b"c:/env/a/".to_vec(), b"c:/env/b/".to_vec()],
+                "c:/env/a;relative",
+            );
+            let configured = Basedirs::try_from_iter(std::env::split_paths(if cfg!(windows) {
+                "c:/conf"
+            } else {
+                "/conf"
+            }))
+            .unwrap();
+            let env = |k: &str, v: &str| vec![(OsString::from(k), OsString::from(v))];
+
+            assert_eq!(compile_basedirs(&[], &configured), &configured[..]);
+            assert_eq!(
+                compile_basedirs(&env("SCCACHE_BASEDIRS", value), &configured),
+                expected.as_slice()
+            );
+            assert!(compile_basedirs(&env("SCCACHE_BASEDIRS", ""), &configured).is_empty());
+            assert_eq!(
+                compile_basedirs(&env("SCCACHE_BASEDIRS", relative), &configured),
+                &configured[..]
+            );
+
+            let lowercase = compile_basedirs(&env("sccache_basedirs", value), &configured);
+            #[cfg(windows)]
+            assert_eq!(lowercase, expected.as_slice());
+            #[cfg(not(windows))]
+            assert_eq!(lowercase, &configured[..]);
+
+            #[cfg(unix)]
+            let invalid = {
+                use std::os::unix::ffi::OsStringExt;
+                OsString::from_vec(vec![0xff])
+            };
+            #[cfg(windows)]
+            let invalid = {
+                use std::os::windows::ffi::OsStringExt;
+                OsString::from_wide(&[0xd800])
+            };
+            assert_eq!(
+                compile_basedirs(&[("SCCACHE_BASEDIRS".into(), invalid)], &configured),
+                &configured[..]
+            );
         }
     }
 

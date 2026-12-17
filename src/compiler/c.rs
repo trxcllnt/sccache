@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "dist-client")]
+use crate::dist::JobInput;
 use crate::{
     cache::{Cache, FileObjectSource, Storage},
     compiler::{
         CacheControl, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
-        Compiler, CompilerArguments, CompilerHasher, CompilerKind, GenerateHashKeyArgs, HashResult,
-        Language, SingleCompileCommand,
+        Compiler, CompilerArguments, CompilerHasher, CompilerKind, DistPackagers,
+        GenerateHashKeyArgs, HashResult, Language, SingleCompileCommand,
         cicc::Cicc,
         clang::Clang,
         cudafe::CudaFE,
@@ -35,7 +37,7 @@ use crate::{
             SourceFileDeps, SourceFileEntry,
         },
     },
-    dist,
+    dist::{self, pkg},
     errors::*,
     mock_command::{CommandCreatorSync, ProcessOutput},
     server::SccacheService,
@@ -58,12 +60,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt;
-
-#[cfg(feature = "dist-client")]
-use crate::{
-    compiler::{DistPackagers, NoopOutputsRewriter},
-    dist::{JobInput, pkg},
-};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -148,6 +144,7 @@ pub struct GenerateDependenciesArgs<'a, T: CommandCreatorSync> {
 }
 
 pub struct GenerateCompileCommandsArgs<'a> {
+    pub basedirs: Vec<Vec<u8>>,
     pub executable: &'a Path,
     pub parsed_args: &'a ParsedArguments,
     pub cwd: &'a Path,
@@ -326,6 +323,7 @@ impl ParsedArguments {
 /// A generic implementation of the `Compilation` trait for C/C++ compilers.
 #[derive(Clone, Debug)]
 struct CCompilation<I: CCompilerImpl, T: CommandCreatorSync> {
+    basedirs: Vec<Vec<u8>>,
     parsed_args: ParsedArguments,
     is_locally_preprocessed: bool,
     executable: PathBuf,
@@ -998,6 +996,7 @@ where
             HashResult {
                 key: obj_key.clone(),
                 compilation: Box::new(CCompilation {
+                    basedirs: args.basedirs,
                     compiler: self.compiler,
                     cwd: cwd.to_owned(),
                     obj_key,
@@ -1548,37 +1547,32 @@ async fn put_dependencies(
 }
 
 #[derive(Debug, Clone)]
-struct CCompilerCommand<C, I, T>
+struct CCompilerCommand<I, T>
 where
-    C: CCompilerImpl,
     I: CompileCommandImpl,
     T: CommandCreatorSync,
 {
     cmd: I,
-    compilation: CCompilation<C, T>,
     __: std::marker::PhantomData<T>,
 }
 
-impl<C, I, T> CCompilerCommand<C, I, T>
+impl<I, T> CCompilerCommand<I, T>
 where
-    C: CCompilerImpl,
     I: CompileCommandImpl,
     T: CommandCreatorSync,
 {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(cmd: I, compilation: CCompilation<C, T>) -> Box<dyn CompileCommand<T>> {
+    pub fn new(cmd: I) -> Box<dyn CompileCommand<T>> {
         Box::new(CCompilerCommand {
             cmd,
-            compilation,
-            __: std::marker::PhantomData {},
+            __: std::marker::PhantomData::<T> {},
         }) as Box<dyn CompileCommand<T>>
     }
 }
 
 #[async_trait]
-impl<C, I, T> CompileCommand<T> for CCompilerCommand<C, I, T>
+impl<I, T> CompileCommand<T> for CCompilerCommand<I, T>
 where
-    C: CCompilerImpl,
     I: CompileCommandImpl,
     T: CommandCreatorSync,
 {
@@ -1605,56 +1599,92 @@ where
     }
 
     fn box_clone(&self) -> Box<dyn CompileCommand<T>> {
-        CCompilerCommand::<C, I, T>::new(self.cmd.clone(), self.compilation.clone())
+        CCompilerCommand::<I, T>::new(self.cmd.clone())
     }
 }
 
 #[async_trait]
-impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I, T> {
+impl<C: CCompilerImpl, T: CommandCreatorSync> Compilation<T> for CCompilation<C, T> {
     fn generate_compile_commands(
-        &self,
+        self: Box<Self>,
     ) -> Result<(
         Box<dyn CompileCommand<T>>,
-        Option<dist::CompileCommand>,
+        Option<(dist::CompileCommand, DistPackagers)>,
         Cacheable,
     )> {
         let CCompilation {
-            parsed_args,
-            executable,
+            basedirs,
             compiler,
             cwd,
+            deps_args,
+            dist_files,
             env_vars,
+            executable,
+            obj_key,
+            parsed_args,
             ..
-        } = self;
+        } = *self;
+
+        // Ignore unused variables
+        #[cfg(not(feature = "dist-client"))]
+        {
+            let _ = deps_args;
+            let _ = dist_files;
+            let _ = obj_key;
+        }
 
         compiler
             .generate_compile_commands(GenerateCompileCommandsArgs {
-                executable,
-                parsed_args,
-                cwd,
-                env_vars,
+                basedirs,
+                executable: &executable,
+                parsed_args: &parsed_args,
+                cwd: &cwd,
+                env_vars: &env_vars,
             })
             .map(|(command, dist_command, cacheable)| {
                 (
-                    CCompilerCommand::new(command, self.clone()),
-                    dist_command,
+                    CCompilerCommand::<_, T>::new(command),
+                    dist_command.map(|dist_command| {
+                        #[cfg(not(feature = "dist-client"))]
+                        let inputs_packager = Box::new(CInputsPackager);
+                        #[cfg(feature = "dist-client")]
+                        let inputs_packager = Box::new(CInputsPackager {
+                            output_dirs: {
+                                let mut dirs =
+                                    compilation_outputs_as_iter(parsed_args.outputs.iter(), &cwd)
+                                        .map(|obj| obj.dir)
+                                        .collect::<Vec<_>>();
+                                dirs.push(cwd);
+                                dirs
+                            },
+                            parsed_args,
+                            dist_files,
+                            env_vars: env_vars.clone(),
+                            deps_args,
+                            obj_key,
+                        });
+
+                        #[cfg(not(feature = "dist-client"))]
+                        let toolchain_packager = Box::new(CToolchainPackager);
+                        #[cfg(feature = "dist-client")]
+                        let toolchain_packager = Box::new(CToolchainPackager {
+                            env_vars,
+                            executable,
+                            kind: compiler.kind(),
+                            extra_files: compiler.extra_dist_files().collect(),
+                        });
+
+                        (
+                            dist_command,
+                            (
+                                inputs_packager as Box<dyn pkg::InputsPackager>,
+                                toolchain_packager as Box<dyn pkg::ToolchainPackager>,
+                            ),
+                        )
+                    }),
                     cacheable,
                 )
             })
-    }
-
-    #[cfg(feature = "dist-client")]
-    fn into_dist_packagers(self: Box<Self>) -> Result<DistPackagers> {
-        let toolchain_packager = Box::new(CToolchainPackager {
-            env_vars: self.env_vars.clone(),
-            executable: self.executable.clone(),
-            extra_files: self.compiler.extra_dist_files().collect(),
-            kind: self.compiler.kind(),
-        });
-
-        let outputs_rewriter = Box::new(NoopOutputsRewriter);
-
-        Ok((self, toolchain_packager, outputs_rewriter))
     }
 
     fn is_locally_preprocessed(&self) -> bool {
@@ -1675,21 +1705,30 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I,
     }
 
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a> {
-        Box::new(self.parsed_args.outputs.iter().map(|(k, output)| {
-            let dir = self
-                .cwd
-                .join(&output.path)
-                .parent()
-                .unwrap_or(self.cwd.as_path())
-                .to_owned();
-            FileObjectSource {
-                key: k.to_string(),
-                dir,
-                path: output.path.clone(),
-                optional: output.optional,
-            }
-        }))
+        Box::new(compilation_outputs_as_iter(
+            self.parsed_args.outputs.iter(),
+            &self.cwd,
+        ))
     }
+}
+
+pub(crate) fn compilation_outputs_as_iter<
+    'a,
+    I: Iterator<Item = (K, &'a ArtifactDescriptor)> + 'a,
+    K: AsRef<str>,
+>(
+    outputs: I,
+    cwd: &'a Path,
+) -> impl Iterator<Item = FileObjectSource> + 'a {
+    outputs.map(|(k, output)| {
+        let dir = cwd.join(&output.path).parent().unwrap_or(cwd).to_owned();
+        FileObjectSource {
+            key: k.as_ref().to_string(),
+            dir,
+            path: output.path.clone(),
+            optional: output.optional,
+        }
+    })
 }
 
 async fn get_dependencies_dist<I, T>(
@@ -1749,28 +1788,38 @@ where
     Ok(dist_files)
 }
 
+#[cfg(not(feature = "dist-client"))]
+pub(crate) struct CInputsPackager;
+
+#[cfg(feature = "dist-client")]
+#[derive(Clone, Debug)]
+struct CInputsPackager<I: CCompilerImpl, T: CommandCreatorSync> {
+    parsed_args: ParsedArguments,
+    output_dirs: Vec<PathBuf>,
+    dist_files: Vec<PathBuf>,
+    env_vars: Vec<(OsString, OsString)>,
+    deps_args: Option<GetDependenciesArgs<I, T>>,
+    obj_key: String,
+}
+
 #[cfg(feature = "dist-client")]
 #[async_trait]
-impl<I: CCompilerImpl, T: CommandCreatorSync> pkg::InputsPackager for CCompilation<I, T> {
+impl<I: CCompilerImpl, T: CommandCreatorSync> pkg::InputsPackager for CInputsPackager<I, T> {
     async fn describe_inputs(
         self: Box<Self>,
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<(dist::ArchiveContents, BTreeMap<String, JobInput>)> {
-        let mut output_dirs = self.outputs().map(|obj| obj.dir).collect::<Vec<_>>();
-
-        let CCompilation {
-            cwd,
+        let CInputsPackager {
             parsed_args,
+            output_dirs,
             mut dist_files,
             env_vars,
             deps_args,
-            ..
+            obj_key,
         } = *self;
 
-        output_dirs.push(cwd);
-
         if let Some(deps_args) = deps_args {
-            dist_files.extend(get_dependencies_dist(&self.obj_key, deps_args).await?);
+            dist_files.extend(get_dependencies_dist(&obj_key, deps_args).await?);
         }
 
         let (contents, inputs, pt) = crate::util::spawn_blocking({
@@ -1835,6 +1884,9 @@ pub fn named_file(executable: &Path, arg: &str) -> Option<PathBuf> {
         crate::util::which(path.as_os_str()).ok()
     }
 }
+
+#[cfg(not(feature = "dist-client"))]
+pub(crate) struct CToolchainPackager;
 
 #[cfg(feature = "dist-client")]
 #[allow(unused)]

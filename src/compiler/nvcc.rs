@@ -652,6 +652,7 @@ impl CCompilerImpl for Nvcc {
             parsed_args,
             cwd,
             env_vars,
+            basedirs,
             ..
         }: GenerateCompileCommandsArgs<'_>,
     ) -> Result<(
@@ -659,7 +660,14 @@ impl CCompilerImpl for Nvcc {
         Option<dist::CompileCommand>,
         Cacheable,
     )> {
-        generate_compile_commands(parsed_args, executable, cwd, env_vars, &self.host_compiler)
+        generate_compile_commands(
+            parsed_args,
+            executable,
+            cwd,
+            env_vars,
+            basedirs,
+            &self.host_compiler,
+        )
     }
 }
 
@@ -668,6 +676,7 @@ fn generate_compile_commands(
     executable: &Path,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
+    basedirs: Vec<Vec<u8>>,
     host_compiler: &NvccHostCompiler,
 ) -> Result<(NvccCompileCommand, Option<dist::CompileCommand>, Cacheable)> {
     let env_vars = env_vars
@@ -695,6 +704,7 @@ fn generate_compile_commands(
         arguments,
         compile_flag,
         env_vars,
+        basedirs,
         cwd: cwd.to_owned(),
         host_compiler: host_compiler.clone(),
         // Only here so we can include it in logs
@@ -890,6 +900,7 @@ pub(crate) struct NvccCompileCommand {
     arguments: Vec<OsString>,
     compile_flag: NvccCompileFlag,
     env_vars: Vec<(OsString, OsString)>,
+    basedirs: Vec<Vec<u8>>,
     cwd: PathBuf,
     host_compiler: NvccHostCompiler,
     output_path: PathBuf,
@@ -926,6 +937,7 @@ impl CompileCommandImpl for NvccCompileCommand {
             arguments,
             compile_flag,
             env_vars,
+            basedirs,
             cwd,
             host_compiler,
             num_parallel,
@@ -1025,6 +1037,7 @@ impl CompileCommandImpl for NvccCompileCommand {
                                 out_dir.as_ref().path(),
                                 keep_dir.as_deref(),
                                 &nvcc_internal_files,
+                                basedirs,
                                 pending.take(),
                             )
                         }))
@@ -2376,6 +2389,7 @@ async fn run_nvcc_subcommands_group<T>(
     obj_dir: &Path,
     keep_dir: Option<&Path>,
     nvcc_internal_files: &HashMap<String, String>,
+    basedirs: &[Vec<u8>],
     mut pending: Option<crate::server::SccacheGaugeIncrement>,
 ) -> Result<ProcessOutput>
 where
@@ -2424,6 +2438,7 @@ where
                                 cmd.args,
                                 cmd.cwd,
                                 cmd.env_vars,
+                                basedirs.to_owned(),
                                 pending,
                             )
                             .await
