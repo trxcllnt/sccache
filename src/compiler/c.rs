@@ -1794,17 +1794,6 @@ where
 #[cfg(not(feature = "dist-client"))]
 pub(crate) struct CInputsPackager;
 
-#[cfg(not(feature = "dist-client"))]
-#[async_trait]
-impl<T: Send> pkg::InputsPackager for T {
-    async fn describe_inputs(
-        self: Box<Self>,
-        path_transformer: &mut dist::PathTransformer,
-    ) -> Result<(dist::ArchiveContents, BTreeMap<String, JobInput>)> {
-        bail!("Automatic packaging not supported on this platform")
-    }
-}
-
 #[cfg(feature = "dist-client")]
 #[derive(Clone, Debug)]
 struct CInputsPackager<I: CCompilerImpl, T: CommandCreatorSync> {
@@ -1911,10 +1900,10 @@ pub(crate) struct CToolchainPackager {
     extra_files: Vec<PathBuf>,
 }
 
-#[cfg(not(all(
+#[cfg(all(
     feature = "dist-client",
-    not(target_os = "macos"),
-    any(
+    target_os = "macos",
+    not(any(
         all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1924,9 +1913,24 @@ pub(crate) struct CToolchainPackager {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ),
         target_os = "freebsd"
-    )
-)))]
+    ))
+))]
 #[async_trait]
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "macos",
+    not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "windows",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        target_os = "freebsd"
+    ))
+))]
 impl pkg::ToolchainPackager for CToolchainPackager {
     async fn package(
         self: Box<Self>,
@@ -1960,6 +1964,21 @@ impl CToolchainPackager {
     )
 ))]
 #[async_trait]
+#[cfg(all(
+    feature = "dist-client",
+    not(target_os = "macos"),
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "windows",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        target_os = "freebsd"
+    )
+))]
 impl pkg::ToolchainPackager for CToolchainPackager {
     async fn package(
         self: Box<Self>,

@@ -3104,10 +3104,10 @@ struct RustToolchainPackager {
     target_libdir: PathBuf,
 }
 
-#[cfg(not(all(
+#[cfg(all(
     feature = "dist-client",
-    not(target_os = "macos"),
-    any(
+    target_os = "macos",
+    not(any(
         all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -3117,9 +3117,24 @@ struct RustToolchainPackager {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ),
         target_os = "freebsd"
-    )
-)))]
+    ))
+))]
 #[async_trait]
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "macos",
+    not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "windows",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        target_os = "freebsd"
+    ))
+))]
 impl pkg::ToolchainPackager for RustToolchainPackager {
     async fn package(
         self: Box<Self>,
@@ -3145,6 +3160,21 @@ impl pkg::ToolchainPackager for RustToolchainPackager {
     )
 ))]
 #[async_trait]
+#[cfg(all(
+    feature = "dist-client",
+    not(target_os = "macos"),
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "windows",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        target_os = "freebsd"
+    )
+))]
 impl pkg::ToolchainPackager for RustToolchainPackager {
     async fn package(
         self: Box<Self>,
