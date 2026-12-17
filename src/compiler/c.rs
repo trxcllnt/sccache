@@ -1927,7 +1927,7 @@ pub(crate) struct CToolchainPackager {
     )
 )))]
 #[async_trait]
-impl<T: Send + Sync> pkg::ToolchainPackager for CToolchainPackager {
+impl pkg::ToolchainPackager for CToolchainPackager {
     async fn package(
         self: Box<Self>,
         _: &mut dist::PathTransformer,

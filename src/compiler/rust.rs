@@ -3120,7 +3120,7 @@ struct RustToolchainPackager {
     )
 )))]
 #[async_trait]
-impl<T: Send + Sync> pkg::ToolchainPackager for RustToolchainPackager {
+impl pkg::ToolchainPackager for RustToolchainPackager {
     async fn package(
         self: Box<Self>,
         _: &mut dist::PathTransformer,
