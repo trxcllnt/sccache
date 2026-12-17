@@ -204,7 +204,7 @@ fn test_toolchain_package_through_symlinked_libdir() {
         .unwrap();
     // `tarify_path` resolves every symlink in the path, so the expectations
     // below have to be built from a path that has none of its own.
-    let root = tempdir.path().canonicalize().unwrap();
+    let root = dunce::canonicalize(tempdir.path()).unwrap();
     let sysroot = root.join("sysroot");
 
     // A real ELF, so that `add_executable_and_deps` can run ldd against it.

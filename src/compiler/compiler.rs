@@ -3315,7 +3315,7 @@ mod test {
                 &env,
             ))
             .unwrap();
-        assert_eq!(assembler, found.canonicalize().unwrap());
+        assert_eq!(assembler, dunce::canonicalize(found).unwrap());
     }
 
     #[test]

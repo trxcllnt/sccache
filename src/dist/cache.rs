@@ -719,9 +719,7 @@ mod server {
 
         let mut inflated_size = 0;
         let mut dirs = Vec::new();
-        let dst = inflated_path
-            .canonicalize()
-            .unwrap_or_else(|_| inflated_path.to_owned());
+        let dst = dunce::canonicalize(inflated_path).unwrap_or_else(|_| inflated_path.to_owned());
 
         for entry in archive.entries()? {
             let mut entry = entry?;
