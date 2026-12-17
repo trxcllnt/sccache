@@ -15,7 +15,7 @@
 #[cfg(feature = "dist-client")]
 use {
     crate::{
-        dist::{JobInput, pkg},
+        dist::JobInput,
         lru_disk_cache::{LruCache, Meter},
         util::path_to_str,
     },
@@ -38,7 +38,8 @@ use crate::{
         args::*,
         c::{ArtifactDescriptor, compilation_outputs_as_iter},
     },
-    counted_array, dist,
+    counted_array,
+    dist::{self, pkg},
     errors::*,
     mock_command::{CommandCreatorSync, ProcessOutput, RunCommand},
     util::{
@@ -3103,17 +3104,47 @@ struct RustToolchainPackager {
     target_libdir: PathBuf,
 }
 
+#[cfg(not(all(
+    feature = "dist-client",
+    not(target_os = "macos"),
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "windows",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        target_os = "freebsd"
+    )
+)))]
+#[async_trait]
+impl<T: Send + Sync> pkg::ToolchainPackager for RustToolchainPackager {
+    async fn package(
+        self: Box<Self>,
+        _: &mut dist::PathTransformer,
+    ) -> Result<Arc<dyn pkg::ArchivePackager>> {
+        bail!("Automatic packaging not supported on this platform")
+    }
+}
+
 #[cfg(all(
     feature = "dist-client",
     not(target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "windows",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        target_os = "freebsd"
+    )
 ))]
 #[async_trait]
-#[cfg(all(
-    feature = "dist-client",
-    not(target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 impl pkg::ToolchainPackager for RustToolchainPackager {
     async fn package(
         self: Box<Self>,
