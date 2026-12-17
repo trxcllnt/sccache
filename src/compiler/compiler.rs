@@ -990,32 +990,12 @@ where
 
         let outputs = compilation
             .outputs()
+            .filter(|output| !output.key.starts_with("dep")) // key "dep" means dependency file
             .map(|output| FileObjectSource {
                 path: cwd.join(output.path),
                 ..output
             })
             .collect::<Vec<_>>();
-
-        let outputs = if compilation.is_locally_preprocessed() {
-            // In this mode, cache entries are exclusively distinguished by their preprocessed
-            // source contents. But two files may differ in their names and / or the names of
-            // included files while still producing the same preprocessed output, so they get the
-            // same cache entry. That entry will have wrong (file names) dependency informaton in
-            // the dependency file except for the compilation unit that originally produced it.
-            // Since we did local preprocessing, that should already have produced the dependency
-            // file - just leave that one alone and don't overwrite it from the cache.
-            outputs
-                .iter()
-                .filter(|fobj_source| !fobj_source.key.starts_with("dep")) // key "dep" means dependency file
-                .cloned()
-                .collect()
-        } else {
-            // In this mode, no local preprocessing was done, so the dependency file (if any)
-            // has not been created. But in this mode, the cache key also includes a lot of
-            // information about filenames (and less relevant here, file hashes), so it *is* safe
-            // to restore the dependency file from the cache.
-            outputs.clone()
-        };
 
         Self {
             cache_control,
@@ -1934,10 +1914,6 @@ where
         Option<(dist::CompileCommand, DistPackagers)>,
         Cacheable,
     )>;
-
-    fn is_locally_preprocessed(&self) -> bool {
-        true
-    }
 
     fn save_outputs_as_job_input(&self) -> bool {
         false

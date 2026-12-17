@@ -155,10 +155,11 @@ impl Digest {
     /// See [`TimeMacroFinder`] for more details.
     pub async fn from_file_with_macro_finders(
         path: &Path,
+        mtime: Option<chrono::DateTime<chrono::Utc>>,
         compile_timestamp: chrono::DateTime<chrono::Utc>,
     ) -> Result<(Self, TimeMacroFinder, HiddenIncludesFinder)> {
         Self::new()
-            .with_file_and_macro_finders(path, compile_timestamp)
+            .with_file_and_macro_finders(path, mtime, compile_timestamp)
             .await
     }
 
@@ -167,9 +168,10 @@ impl Digest {
     /// See [`TimeMacroFinder`] for more details.
     pub fn from_file_with_macro_finders_sync(
         path: &Path,
+        mtime: Option<chrono::DateTime<chrono::Utc>>,
         compile_timestamp: chrono::DateTime<chrono::Utc>,
     ) -> Result<(Self, TimeMacroFinder, HiddenIncludesFinder)> {
-        Self::new().with_file_and_macro_finders_sync(path, compile_timestamp)
+        Self::new().with_file_and_macro_finders_sync(path, mtime, compile_timestamp)
     }
 
     /// Calculate the BLAKE3 digest of the contents read from `reader`, calling
@@ -259,6 +261,7 @@ impl Digest {
     pub async fn with_file_and_macro_finders(
         self,
         path: &Path,
+        mtime: Option<chrono::DateTime<chrono::Utc>>,
         compile_timestamp: chrono::DateTime<chrono::Utc>,
     ) -> Result<(Self, TimeMacroFinder, HiddenIncludesFinder)> {
         use chrono::Datelike;
@@ -275,7 +278,7 @@ impl Digest {
         if time_finder.found_date() {
             debug!("found __DATE__ in {path:?}");
             digest.delimiter(b"date");
-            let date = compile_timestamp.date_naive();
+            let date = compile_timestamp.with_timezone(&chrono::Local).date_naive();
             digest.update(&date.year().to_le_bytes());
             digest.update(&date.month().to_le_bytes());
             digest.update(&date.day().to_le_bytes());
@@ -283,15 +286,11 @@ impl Digest {
 
         if time_finder.found_timestamp() {
             debug!("found __TIMESTAMP__ in {path:?}");
-            let mtime: chrono::DateTime<chrono::Local> = async_fs::symlink_metadata(path)
-                .await
-                .with_context(|| format!("Failed to read file metadata for hashing: {path:?}"))?
-                .modified()
-                .with_context(|| format!("Failed to read file mtime for hashing: {path:?}"))?
-                .into();
+            let mtime = mtime
+                .with_context(|| format!("Failed to read file mtime for hashing: {path:?}"))?;
 
             digest.delimiter(b"timestamp");
-            digest.update(&mtime.naive_local().and_utc().timestamp().to_le_bytes());
+            digest.update(&mtime.timestamp().to_le_bytes());
         }
 
         Ok((digest, time_finder, hinc_finder))
@@ -303,6 +302,7 @@ impl Digest {
     pub fn with_file_and_macro_finders_sync(
         self,
         path: &Path,
+        mtime: Option<chrono::DateTime<chrono::Utc>>,
         compile_timestamp: chrono::DateTime<chrono::Utc>,
     ) -> Result<(Self, TimeMacroFinder, HiddenIncludesFinder)> {
         use chrono::Datelike;
@@ -318,7 +318,7 @@ impl Digest {
         if time_finder.found_date() {
             debug!("found __DATE__ in {path:?}");
             digest.delimiter(b"date");
-            let date = compile_timestamp.date_naive();
+            let date = compile_timestamp.with_timezone(&chrono::Local).date_naive();
             digest.update(&date.year().to_le_bytes());
             digest.update(&date.month().to_le_bytes());
             digest.update(&date.day().to_le_bytes());
@@ -326,11 +326,8 @@ impl Digest {
 
         if time_finder.found_timestamp() {
             debug!("found __TIMESTAMP__ in {path:?}");
-            let mtime: chrono::DateTime<chrono::Local> = fs::symlink_metadata(path)
-                .with_context(|| format!("Failed to read file metadata for hashing: {path:?}"))?
-                .modified()
-                .with_context(|| format!("Failed to read file mtime for hashing: {path:?}"))?
-                .into();
+            let mtime = mtime
+                .with_context(|| format!("Failed to read file mtime for hashing: {path:?}"))?;
 
             digest.delimiter(b"timestamp");
             digest.update(&mtime.naive_local().and_utc().timestamp().to_le_bytes());

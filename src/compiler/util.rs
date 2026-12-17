@@ -20,6 +20,7 @@ use crate::{
     util::{Digest, MetadataCtimeExt, Timestamp},
 };
 use bytes::{Buf, BufMut, BytesMut};
+use chrono::{DateTime, Utc};
 use fs_err as fs;
 use memchr::{memchr_iter, memchr2, memchr3, memmem};
 use serde::{Deserialize, Serialize, de, ser::SerializeMap};
@@ -38,7 +39,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub struct SourceFileEntry {
-    pub compiled_at: chrono::DateTime<chrono::Utc>,
+    pub compiled_at: DateTime<Utc>,
     #[cfg(unix)]
     pub dev: u64,
     #[cfg(unix)]
@@ -147,7 +148,8 @@ pub trait SourceFileAnalyzer: fmt::Debug {
     fn analyze(
         &self,
         path: &Path,
-        compile_timestamp: chrono::DateTime<chrono::Utc>,
+        mtime: Option<DateTime<Utc>>,
+        compile_timestamp: DateTime<Utc>,
     ) -> Result<SourceFileAnalysis>;
 }
 
@@ -158,11 +160,15 @@ impl SourceFileAnalyzer for CSourceFileAnalyzer {
     fn analyze(
         &self,
         path: &Path,
-        compile_timestamp: chrono::DateTime<chrono::Utc>,
+        mtime: Option<DateTime<Utc>>,
+        compile_timestamp: DateTime<Utc>,
     ) -> Result<SourceFileAnalysis> {
-        let digest_and_finder = Digest::from_file_with_macro_finders_sync(path, compile_timestamp)
-            .with_context(|| format!("while reading '{}'", path.display()))
-            .map(|(digest, time_finder, hinc_finder)| (digest.finish(), time_finder, hinc_finder));
+        let digest_and_finder =
+            Digest::from_file_with_macro_finders_sync(path, mtime, compile_timestamp)
+                .with_context(|| format!("while reading '{}'", path.display()))
+                .map(|(digest, time_finder, hinc_finder)| {
+                    (digest.finish(), time_finder, hinc_finder)
+                });
 
         let (digest, time_finder, hinc_finder) = match digest_and_finder {
             Ok(val) => val,
@@ -185,7 +191,12 @@ impl SourceFileAnalyzer for CSourceFileAnalyzer {
 pub struct SourceFileHasher;
 
 impl SourceFileAnalyzer for SourceFileHasher {
-    fn analyze(&self, path: &Path, _: chrono::DateTime<chrono::Utc>) -> Result<SourceFileAnalysis> {
+    fn analyze(
+        &self,
+        path: &Path,
+        _: Option<DateTime<Utc>>,
+        _: DateTime<Utc>,
+    ) -> Result<SourceFileAnalysis> {
         Ok(SourceFileAnalysis {
             digest: Digest::from_file_sync(path)?.finish(),
             ..Default::default()
@@ -216,7 +227,7 @@ impl SourceFileCache {
     pub fn get(
         &self,
         path: &Path,
-        compile_timestamp: chrono::DateTime<chrono::Utc>,
+        compile_timestamp: DateTime<Utc>,
     ) -> Result<Arc<SourceFileEntry>> {
         use chrono::Datelike;
         #[cfg(unix)]
@@ -274,7 +285,11 @@ impl SourceFileCache {
         } else {
             let analysis = self
                 .analyzer
-                .analyze(path, compile_timestamp)
+                .analyze(
+                    path,
+                    mtime.and_then(|mtime| mtime.to_utc()),
+                    compile_timestamp,
+                )
                 .inspect_err(|err| {
                     trace!(
                         "[SourceFileCache::get('{}', {compile_timestamp})]: {err:#}",
@@ -283,7 +298,7 @@ impl SourceFileCache {
                 })?;
 
             let entry = Arc::new(SourceFileEntry {
-                compiled_at: compile_timestamp,
+                compiled_at: compile_timestamp.to_utc(),
                 #[cfg(unix)]
                 dev,
                 #[cfg(unix)]
@@ -441,7 +456,7 @@ impl SourceFileDeps {
     pub fn find_dependencies(
         &mut self,
         source_file_cache: &SourceFileCache,
-        compile_timestamp: chrono::DateTime<chrono::Utc>,
+        compile_timestamp: DateTime<Utc>,
         transitive: bool,
         out_pretty: &str,
     ) -> (bool, Option<(String, Dependencies, HiddenIncludes)>) {
@@ -508,7 +523,7 @@ impl SourceFileDeps {
     /// A result matches if all of its include files exist on disk and have not changed.
     fn test_dependencies(
         source_file_cache: &SourceFileCache,
-        compile_timestamp: chrono::DateTime<chrono::Utc>,
+        compile_timestamp: DateTime<Utc>,
         dependencies: &mut [SourceFileMeta],
         hidden_incs: &mut HiddenIncludes,
         transitive: bool,
@@ -2746,7 +2761,7 @@ struct __nv_fp4x4_e2m1;
     //         ..Default::default()
     //     };
 
-    //     let compile_timestamp = chrono::Utc::now();
+    //     let compile_timestamp = Utc::now();
 
     //     // Test 1: With basedirs, hashes should be the same
     //     let hash1_with_basedirs = preprocessor_cache_entry_hash_key(

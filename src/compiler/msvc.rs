@@ -63,6 +63,9 @@ impl CCompilerImpl for Msvc {
     fn plusplus(&self) -> bool {
         false
     }
+    fn supports_source_date_epoch(&self) -> bool {
+        false
+    }
     fn version(&self) -> Option<String> {
         self.version.clone()
     }

@@ -325,7 +325,6 @@ impl ParsedArguments {
 struct CCompilation<I: CCompilerImpl, T: CommandCreatorSync> {
     basedirs: Vec<Vec<u8>>,
     parsed_args: ParsedArguments,
-    is_locally_preprocessed: bool,
     executable: PathBuf,
     compiler: I,
     cwd: PathBuf,
@@ -405,6 +404,10 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
     fn plusplus(&self) -> bool;
     /// Return the compiler version reported by the compiler executable.
     fn version(&self) -> Option<String>;
+    /// Return whether the compiler supports SOURCE_DATE_EPOCH
+    fn supports_source_date_epoch(&self) -> bool {
+        true
+    }
     /// Return paths to extra files that should be included in the dist toolchain.
     fn extra_dist_files(&self) -> impl Iterator<Item = PathBuf> {
         std::iter::empty()
@@ -495,6 +498,9 @@ impl CCompilerImpl for AnyCCompiler {
     }
     fn plusplus(&self) -> bool {
         dispatch_c_compiler!(self, c => c.plusplus())
+    }
+    fn supports_source_date_epoch(&self) -> bool {
+        dispatch_c_compiler!(self, c => c.supports_source_date_epoch())
     }
     fn version(&self) -> Option<String> {
         dispatch_c_compiler!(self, c => c.version())
@@ -862,54 +868,59 @@ where
         // If the compiler has support for it, the expansion of __DATE__ will change
         // according to the value of SOURCE_DATE_EPOCH. If the compiler doesn't support
         // it (i.e. MSVC), this envvar shouldn't be defined.
-        let compile_timestamp = env_vars
-            .iter()
-            .find(|(k, _)| k == "SOURCE_DATE_EPOCH")
-            .and_then(|(_, v)| v.as_os_str().to_str())
-            .and_then(|v| v.parse().ok())
-            .and_then(DateTime::from_timestamp_secs)
-            .unwrap_or_else(Utc::now);
+        let compile_timestamp = if self.compiler.supports_source_date_epoch() {
+            env_vars
+                .iter()
+                .find(|(k, _)| k == "SOURCE_DATE_EPOCH")
+                .and_then(|(_, v)| v.as_os_str().to_str())
+                .and_then(|v| v.parse().ok())
+                .and_then(DateTime::from_timestamp_secs)
+                .unwrap_or_else(chrono::Utc::now)
+        } else {
+            chrono::Utc::now()
+        };
 
         // Only get dependencies if the file requires preprocessing
-        let (deps, deps_args, hidden_includes) =
-            if self.parsed_args.language.needs_c_preprocessing() {
-                let start = Instant::now();
+        let (deps, deps_args) = if self.parsed_args.language.needs_c_preprocessing() {
+            let start = Instant::now();
 
-                let deps_args = GetDependenciesArgs {
-                    cache_control,
-                    compile_timestamp,
-                    compiler: self.compiler.clone(),
-                    creator: creator.clone(),
-                    cwd: cwd.to_owned(),
-                    dist_compile: false,
-                    env_vars: env_vars.to_owned(),
-                    executable_digest: self.executable_digest.clone(),
-                    executable: self.executable.clone(),
-                    extra_hashes: self.extra_hashes.clone(),
-                    hidden_includes: HiddenIncludes::default(),
-                    parsed_args: self.parsed_args.clone(),
-                    runtime: runtime.clone(),
-                    service: service.clone(),
-                };
-
-                let (deps, hidden_includes) = get_dependencies(&deps_args).await?;
-
-                hash_files.extend(
-                    deps.dependencies
-                        .sources
-                        .iter()
-                        .map(|meta| PathBuf::from(&meta.path)),
-                );
-
-                trace!(
-                    "[{out_pretty}]: get deps time: {}",
-                    fmt_duration_as_secs(&start.elapsed())
-                );
-
-                (Some(deps), Some(deps_args), hidden_includes)
-            } else {
-                (None, None, Default::default())
+            let mut deps_args = GetDependenciesArgs {
+                cache_control,
+                compile_timestamp,
+                compiler: self.compiler.clone(),
+                creator: creator.clone(),
+                cwd: cwd.to_owned(),
+                dist_compile: false,
+                env_vars: env_vars.to_owned(),
+                executable_digest: self.executable_digest.clone(),
+                executable: self.executable.clone(),
+                extra_hashes: self.extra_hashes.clone(),
+                hidden_includes: HiddenIncludes::default(),
+                parsed_args: self.parsed_args.clone(),
+                runtime: runtime.clone(),
+                service: service.clone(),
             };
+
+            let (deps, hidden_includes) = get_dependencies(&deps_args).await?;
+
+            deps_args.hidden_includes = hidden_includes;
+
+            hash_files.extend(
+                deps.dependencies
+                    .sources
+                    .iter()
+                    .map(|meta| PathBuf::from(&meta.path)),
+            );
+
+            trace!(
+                "[{out_pretty}]: get deps time: {}",
+                fmt_duration_as_secs(&start.elapsed())
+            );
+
+            (Some(deps), Some(deps_args))
+        } else {
+            (None, None)
+        };
 
         let obj_key = if CacheControl::ForceNoCache == cache_control {
             // Skip hashing if we're not going to do any cache reads/writes
@@ -999,16 +1010,12 @@ where
                     basedirs: args.basedirs,
                     compiler: self.compiler,
                     cwd: cwd.to_owned(),
-                    obj_key,
+                    deps_args,
                     dist_files: hash_files,
                     env_vars: env_vars.to_vec(),
                     executable: self.executable,
-                    is_locally_preprocessed: true,
+                    obj_key,
                     parsed_args: self.parsed_args,
-                    deps_args: deps_args.map(|mut deps_args| {
-                        deps_args.hidden_includes = hidden_includes;
-                        deps_args
-                    }),
                 }),
                 weak_toolchain_key,
             },
@@ -1685,10 +1692,6 @@ impl<C: CCompilerImpl, T: CommandCreatorSync> Compilation<T> for CCompilation<C,
                     cacheable,
                 )
             })
-    }
-
-    fn is_locally_preprocessed(&self) -> bool {
-        self.is_locally_preprocessed
     }
 
     fn save_outputs_as_job_input(&self) -> bool {
