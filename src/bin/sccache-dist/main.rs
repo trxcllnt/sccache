@@ -6,10 +6,6 @@ mod build;
 mod cmdline;
 use cmdline::Command;
 
-#[cfg(target_os = "freebsd")]
-use sccache::config::dist::server::PotBuilder;
-#[cfg(not(target_os = "freebsd"))]
-use sccache::config::dist::server::{DockerBuilder, OverlayBuilder};
 use sccache::{
     cache::{StorageKind, disk::DiskCache},
     config::{self, CacheMode, dist::server::Builder},
@@ -20,26 +16,12 @@ use sccache::{
     errors::*,
 };
 
-// Only supported on x86_64/aarch64 Linux machines and on FreeBSD
-#[cfg(not(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    target_os = "freebsd"
-)))]
+#[cfg(not(sccache_dist_server))]
 fn main() {
-    compile_error!("Distributed compilation is only supported on Linux/x86_64 and FreeBSD!");
+    compile_error!("Distributed compilation is only supported on x86_64/aarch64 Linux/FreeBSD!");
 }
 
-// Only supported on x86_64/aarch64 Linux machines and on FreeBSD
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    target_os = "freebsd"
-))]
+#[cfg(sccache_dist_server)]
 fn main() {
     dist::init_logging();
 
@@ -297,7 +279,7 @@ async fn init_builder(
 ) -> Result<Arc<dyn BuilderIncoming>> {
     match config {
         #[cfg(not(target_os = "freebsd"))]
-        Builder::Docker(DockerBuilder {
+        Builder::Docker(sccache::config::dist::server::DockerBuilder {
             image,
             run_cmd,
             exec_cmd,
@@ -307,7 +289,7 @@ async fn init_builder(
                 .context("Docker builder failed to start")?,
         ) as Arc<dyn BuilderIncoming>),
         #[cfg(not(target_os = "freebsd"))]
-        Builder::Overlay(OverlayBuilder {
+        Builder::Overlay(sccache::config::dist::server::OverlayBuilder {
             bwrap_path,
             build_dir,
             exec_cmd,
@@ -326,7 +308,7 @@ async fn init_builder(
             .context("Overlay builder failed to start")?,
         ) as Arc<dyn BuilderIncoming>),
         #[cfg(target_os = "freebsd")]
-        Builder::Pot(PotBuilder {
+        Builder::Pot(sccache::config::dist::server::PotBuilder {
             pot_fs_root,
             clone_from,
             pot_cmd,

@@ -68,36 +68,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// Can dylibs (shared libraries or proc macros) be distributed on this platform?
-#[cfg(all(
-    feature = "dist-client",
-    any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    )
-))]
-pub const CAN_DIST_DYLIBS: bool = true;
-#[cfg(all(
-    feature = "dist-client",
-    not(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    ))
-))]
-pub const CAN_DIST_DYLIBS: bool = false;
+pub const CAN_DIST_DYLIBS: bool = cfg!(dist_client_toolchains);
 
 #[async_trait]
 pub trait CompileCommand<T>: Send + Sync + 'static
@@ -952,15 +923,18 @@ impl<T: CommandCreatorSync> dyn CompilerHasher<T> {
 
 struct CacheLookupOrCompile<'a, T: CommandCreatorSync> {
     cache_control: CacheControl,
+    #[allow(unused)]
     dist_cache_control: CacheControl,
     command_creator: &'a T,
     compilation: Box<dyn Compilation<T>>,
+    #[allow(unused)]
     dist_client: Option<Arc<dyn dist::Client>>,
     hash_key: String,
     out_pretty: String,
     outputs: Vec<FileObjectSource>,
     runtime: tokio::runtime::Handle,
     sccache_service: &'a server::SccacheService<T>,
+    #[allow(unused)]
     weak_toolchain_key: String,
 }
 
@@ -1389,6 +1363,7 @@ struct LocalCompile<T: CommandCreatorSync> {
     outputs: Vec<FileObjectSource>,
 }
 
+#[allow(unused)]
 struct DistCompile {
     cache_control: CacheControl,
     dist_client: Arc<dyn dist::Client>,

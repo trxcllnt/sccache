@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(feature = "dist-client")]
-use crate::dist::JobInput;
 use crate::{
     cache::{Cache, FileObjectSource, Storage},
     compiler::{
@@ -41,7 +39,7 @@ use crate::{
     errors::*,
     mock_command::{CommandCreatorSync, ProcessOutput},
     server::SccacheService,
-    util::{Digest, HashToDigest, apply_basedirs_to_args, fmt_duration_as_secs},
+    util::{self, Digest, HashToDigest, apply_basedirs_to_args, fmt_duration_as_secs},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -320,6 +318,41 @@ impl ParsedArguments {
     }
 }
 
+#[allow(non_camel_case_types)]
+#[derive(Clone, Deserialize, Serialize)]
+pub struct P1689r5_JSON {
+    pub version: u8,
+    pub revision: u8,
+    #[serde(default)]
+    pub rules: Vec<P1689r5_Rule>,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Deserialize, Serialize)]
+pub struct P1689r5_Rule {
+    #[serde(rename = "primary-output")]
+    pub primary_output: String,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
+    pub provides: Vec<P1689r5_Dep>,
+    #[serde(default)]
+    pub requires: Vec<P1689r5_Dep>,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Deserialize, Serialize)]
+pub struct P1689r5_Dep {
+    #[serde(default, rename = "logical-name")]
+    pub logical_name: String,
+    #[serde(default, rename = "source-path")]
+    pub source_path: String,
+    #[serde(default, rename = "lookup-method")]
+    pub lookup_method: String,
+    #[serde(default, rename = "unique-on-source-path")]
+    pub unique_on_source_path: bool,
+}
+
 /// A generic implementation of the `Compilation` trait for C/C++ compilers.
 #[derive(Clone, Debug)]
 struct CCompilation<I: CCompilerImpl, T: CommandCreatorSync> {
@@ -409,6 +442,7 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         true
     }
     /// Return paths to extra files that should be included in the dist toolchain.
+    #[cfg(feature = "dist-client")]
     fn extra_dist_files(&self) -> impl Iterator<Item = PathBuf> {
         std::iter::empty()
     }
@@ -505,6 +539,7 @@ impl CCompilerImpl for AnyCCompiler {
     fn version(&self) -> Option<String> {
         dispatch_c_compiler!(self, c => c.version())
     }
+    #[cfg(feature = "dist-client")]
     fn extra_dist_files(&self) -> impl Iterator<Item = PathBuf> {
         dispatch_c_compiler!(self, c => c.extra_dist_files().collect::<Vec<_>>()).into_iter()
     }
@@ -1230,7 +1265,7 @@ where
 
         let start = Instant::now();
 
-        let (depsfile, needs_update, obj_key_and_deps) = crate::util::spawn_blocking_on(runtime, {
+        let (depsfile, needs_update, obj_key_and_deps) = util::spawn_blocking_on(runtime, {
             let out_pretty = out_pretty.clone().into_owned();
             move || {
                 let (needs_update, obj_key_and_deps) = depsfile.find_dependencies(
@@ -1289,7 +1324,7 @@ where
             for (name, data) in dependencies.outputs.iter() {
                 if let Some(desc) = depfile_outputs.remove(name.as_str()) {
                     depfile_futures.push(async {
-                        crate::util::async_fs::create(cwd.join(&desc.path))
+                        util::async_fs::create(cwd.join(&desc.path))
                             .await?
                             .write_all(data.as_bytes())
                             .await
@@ -1297,8 +1332,8 @@ where
                 }
             }
 
-            let has_all_required_depfiles = depfile_futures.is_empty()
-                || crate::util::try_join_all(depfile_futures).await.is_ok();
+            let has_all_required_depfiles =
+                depfile_futures.is_empty() || util::try_join_all(depfile_futures).await.is_ok();
 
             has_all_required_depfiles
                 && (depfile_outputs.is_empty()
@@ -1356,7 +1391,7 @@ where
 
                 let temp = hidden_includes_input
                     .map(Ok)
-                    .unwrap_or_else(crate::util::temppath)?;
+                    .unwrap_or_else(util::temppath)?;
 
                 let mut f = fs_err::OpenOptions::new()
                     .create(true)
@@ -1409,7 +1444,7 @@ where
             let found_all = deps.len() == deps_len;
             let dependencies = deps.iter().cloned().collect::<Vec<_>>();
 
-            sources = crate::util::spawn_blocking_on(runtime, move || {
+            sources = util::spawn_blocking_on(runtime, move || {
                 dependencies
                     .into_iter()
                     .filter_map(|path| {
@@ -1446,10 +1481,10 @@ where
         }
 
         let outputs = if !depsfile.key.is_empty() && !dist_compile {
-            crate::util::try_join_all(parsed_args.outputs.iter().filter_map(|(name, desc)| {
+            util::try_join_all(parsed_args.outputs.iter().filter_map(|(name, desc)| {
                 if name.starts_with("dep") {
                     Some(async {
-                        crate::util::async_fs::read_to_string(cwd.join(&desc.path))
+                        util::async_fs::read_to_string(cwd.join(&desc.path))
                             .await
                             .or_else(|err| {
                                 if desc.optional {
@@ -1632,14 +1667,6 @@ impl<C: CCompilerImpl, T: CommandCreatorSync> Compilation<T> for CCompilation<C,
             ..
         } = *self;
 
-        // Ignore unused variables
-        #[cfg(not(feature = "dist-client"))]
-        {
-            let _ = deps_args;
-            let _ = dist_files;
-            let _ = obj_key;
-        }
-
         compiler
             .generate_compile_commands(GenerateCompileCommandsArgs {
                 basedirs,
@@ -1649,46 +1676,66 @@ impl<C: CCompilerImpl, T: CommandCreatorSync> Compilation<T> for CCompilation<C,
                 env_vars: &env_vars,
             })
             .map(|(command, dist_command, cacheable)| {
+                #[cfg(not(feature = "dist-client"))]
+                let dist_command = dist_command.map(|dist_command| {
+                    (
+                        dist_command,
+                        (
+                            Box::new(CInputsPackager {
+                                output_dirs: Vec::with_capacity(0),
+                                parsed_args,
+                                dist_files,
+                                env_vars: Vec::with_capacity(0),
+                                deps_args,
+                                obj_key,
+                            }) as Box<dyn pkg::InputsPackager>,
+                            Box::new(CToolchainPackager {
+                                executable,
+                                kind: compiler.kind(),
+                                env_vars: Vec::with_capacity(0),
+                                extra_files: Vec::with_capacity(0),
+                            }) as Box<dyn pkg::ToolchainPackager>,
+                        ),
+                    )
+                });
+
+                #[cfg(feature = "dist-client")]
+                let dist_command = dist_command.map(|dist_command| {
+                    let inputs_packager = Box::new(CInputsPackager {
+                        output_dirs: {
+                            let mut dirs =
+                                compilation_outputs_as_iter(parsed_args.outputs.iter(), &cwd)
+                                    .map(|obj| obj.dir)
+                                    .collect::<Vec<_>>();
+                            dirs.push(cwd);
+                            dirs
+                        },
+                        parsed_args,
+                        dist_files,
+                        env_vars: env_vars.clone(),
+                        deps_args,
+                        obj_key,
+                    });
+
+                    let toolchain_packager = Box::new(CToolchainPackager {
+                        env_vars,
+                        executable,
+                        kind: compiler.kind(),
+                        extra_files: compiler.extra_dist_files().collect(),
+                    });
+
+                    (
+                        dist_command,
+                        (
+                            inputs_packager as Box<dyn pkg::InputsPackager>,
+                            toolchain_packager as Box<dyn pkg::ToolchainPackager>,
+                        ),
+                    )
+                });
+
                 (
                     CCompilerCommand::<_, T>::new(command),
-                    dist_command.map(|dist_command| {
-                        #[cfg(not(feature = "dist-client"))]
-                        let inputs_packager = Box::new(CInputsPackager);
-                        #[cfg(feature = "dist-client")]
-                        let inputs_packager = Box::new(CInputsPackager {
-                            output_dirs: {
-                                let mut dirs =
-                                    compilation_outputs_as_iter(parsed_args.outputs.iter(), &cwd)
-                                        .map(|obj| obj.dir)
-                                        .collect::<Vec<_>>();
-                                dirs.push(cwd);
-                                dirs
-                            },
-                            parsed_args,
-                            dist_files,
-                            env_vars: env_vars.clone(),
-                            deps_args,
-                            obj_key,
-                        });
-
-                        #[cfg(not(feature = "dist-client"))]
-                        let toolchain_packager = Box::new(CToolchainPackager);
-                        #[cfg(feature = "dist-client")]
-                        let toolchain_packager = Box::new(CToolchainPackager {
-                            env_vars,
-                            executable,
-                            kind: compiler.kind(),
-                            extra_files: compiler.extra_dist_files().collect(),
-                        });
-
-                        (
-                            dist_command,
-                            (
-                                inputs_packager as Box<dyn pkg::InputsPackager>,
-                                toolchain_packager as Box<dyn pkg::ToolchainPackager>,
-                            ),
-                        )
-                    }),
+                    dist_command,
                     cacheable,
                 )
             })
@@ -1732,773 +1779,6 @@ pub(crate) fn compilation_outputs_as_iter<
             optional: output.optional,
         }
     })
-}
-
-async fn get_dependencies_dist<I, T>(
-    obj_key: &str,
-    args: GetDependenciesArgs<I, T>,
-) -> Result<Vec<PathBuf>>
-where
-    I: CCompilerImpl,
-    T: CommandCreatorSync,
-{
-    let deps_time = Instant::now();
-    let runtime = args.runtime.clone();
-    let storage = args.service.storage.clone();
-    let cache_write_timeout = args.service.cache_write_timeout;
-    let out_pretty = args.parsed_args.output_pretty().into_owned();
-
-    let (deps, _) = get_dependencies(&GetDependenciesArgs {
-        dist_compile: true,
-        ..args
-    })
-    .await?;
-
-    let deps_time = deps_time.elapsed();
-    trace!(
-        "[{out_pretty}]: get dist deps time: {}",
-        fmt_duration_as_secs(&deps_time)
-    );
-
-    let dist_files = deps
-        .dependencies
-        .sources
-        .iter()
-        .map(|meta| PathBuf::from(&meta.path))
-        .collect::<Vec<_>>();
-
-    if !obj_key.is_empty() && (obj_key != deps.obj_key || deps.write_to_storage) {
-        // If the dependencies cache entry is new or was updated, write it back to
-        // storage.
-        // This happens if the LRU order changes, or if time macros were found and
-        // the entry's includes were updated to match the current ctimes/mtimes.
-        // See [`SourceFileDeps::test_dependencies`].
-        //
-        // Immediately drive the dependency cache write so it
-        // runs concurrently to the compilation.
-        crate::util::spawn_detached_on(
-            &runtime,
-            put_dependencies(
-                obj_key.to_owned(),
-                deps,
-                storage,
-                out_pretty,
-                cache_write_timeout,
-            ),
-        );
-    }
-
-    Ok(dist_files)
-}
-
-#[cfg(not(feature = "dist-client"))]
-pub(crate) struct CInputsPackager;
-
-#[cfg(feature = "dist-client")]
-#[derive(Clone, Debug)]
-struct CInputsPackager<I: CCompilerImpl, T: CommandCreatorSync> {
-    parsed_args: ParsedArguments,
-    output_dirs: Vec<PathBuf>,
-    dist_files: Vec<PathBuf>,
-    env_vars: Vec<(OsString, OsString)>,
-    deps_args: Option<GetDependenciesArgs<I, T>>,
-    obj_key: String,
-}
-
-#[cfg(feature = "dist-client")]
-#[async_trait]
-impl<I: CCompilerImpl, T: CommandCreatorSync> pkg::InputsPackager for CInputsPackager<I, T> {
-    async fn describe_inputs(
-        self: Box<Self>,
-        path_transformer: &mut dist::PathTransformer,
-    ) -> Result<(dist::ArchiveContents, BTreeMap<String, JobInput>)> {
-        let CInputsPackager {
-            parsed_args,
-            output_dirs,
-            mut dist_files,
-            env_vars,
-            deps_args,
-            obj_key,
-        } = *self;
-
-        if let Some(deps_args) = deps_args {
-            dist_files.extend(get_dependencies_dist(&obj_key, deps_args).await?);
-        }
-
-        let (contents, inputs, pt) = crate::util::spawn_blocking({
-            let mut pt = path_transformer.clone();
-            move || {
-                let mut package = pkg::ArchiveBuilder::new(&mut pt);
-
-                // Add the input files and dependencies
-                for paths in [
-                    &output_dirs[..],
-                    &dist_files[..],
-                    &parsed_args.extra_dist_files[..],
-                ] {
-                    for path in paths {
-                        package.add_path(&env_vars, path)?;
-                    }
-                }
-
-                // Get the inputs after simplifying and transforming paths
-                let contents = package.describe()?;
-
-                Ok::<_, anyhow::Error>((contents, BTreeMap::new(), pt))
-            }
-        })
-        .await??;
-
-        *path_transformer = pt;
-
-        Ok::<_, anyhow::Error>((contents, inputs))
-    }
-}
-
-// Helper to use -print-file-name and -print-prog-name to look up
-// files by path.
-pub fn named_file(executable: &Path, arg: &str) -> Option<PathBuf> {
-    let mut output = std::process::Command::new(executable)
-        .arg(arg)
-        .output()
-        .ok()?;
-    debug!(
-        "{} {arg} output:\n{}\n===\n{}",
-        executable.display(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    if !output.status.success() {
-        debug!("exit failure");
-        return None;
-    }
-
-    // Remove the trailing newline (if present)
-    if output.stdout.last() == Some(&b'\n') {
-        output.stdout.pop();
-    }
-
-    // Create our PathBuf from the raw bytes.  Assume that relative
-    // paths can be found via PATH.
-    let path = crate::util::bytes_to_path(output.stdout).ok()?;
-    if path.is_absolute() {
-        Some(path.into_owned())
-    } else {
-        crate::util::which(path.as_os_str()).ok()
-    }
-}
-
-#[cfg(not(feature = "dist-client"))]
-pub(crate) struct CToolchainPackager;
-
-#[cfg(feature = "dist-client")]
-#[allow(unused)]
-pub(crate) struct CToolchainPackager {
-    env_vars: Vec<(OsString, OsString)>,
-    executable: PathBuf,
-    kind: CCompilerKind,
-    extra_files: Vec<PathBuf>,
-}
-
-#[cfg(all(
-    feature = "dist-client",
-    target_os = "macos",
-    not(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    ))
-))]
-#[async_trait]
-#[cfg(all(
-    feature = "dist-client",
-    target_os = "macos",
-    not(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    ))
-))]
-impl pkg::ToolchainPackager for CToolchainPackager {
-    async fn package(
-        self: Box<Self>,
-        _: &mut dist::PathTransformer,
-    ) -> Result<Arc<dyn pkg::ArchivePackager>> {
-        bail!("Automatic packaging not supported on this platform")
-    }
-}
-
-#[cfg(feature = "dist-client")]
-#[allow(unused)]
-impl CToolchainPackager {
-    pub fn named_file(exe: &Path, arg: &str) -> Option<PathBuf> {
-        named_file(exe, arg)
-    }
-}
-
-#[cfg(all(
-    feature = "dist-client",
-    not(target_os = "macos"),
-    any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    )
-))]
-#[async_trait]
-#[cfg(all(
-    feature = "dist-client",
-    not(target_os = "macos"),
-    any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    )
-))]
-impl pkg::ToolchainPackager for CToolchainPackager {
-    async fn package(
-        self: Box<Self>,
-        path_transformer: &mut dist::PathTransformer,
-    ) -> Result<Arc<dyn pkg::ArchivePackager>> {
-        use itertools::Itertools;
-        use tokio_util::compat::TokioAsyncReadCompatExt;
-
-        debug!(
-            "Packaging toolchain for executable {:?}",
-            self.executable.display()
-        );
-        let mut package_builder = pkg::ArchiveBuilder::new(path_transformer);
-
-        // Add gcc implicit specfiles
-        for path in self.extra_files.iter() {
-            package_builder.add_path(&self.env_vars, path)?;
-        }
-
-        // Helper to use -print-file-name and -print-prog-name to look up
-        // files by path.
-        let named_file = |arg: &str| Self::named_file(&self.executable, arg);
-
-        // Helper to add a named file/program by to the package.
-        // We ignore the case where the file doesn't exist, as we don't need it.
-        let add_named_prog = |builder: &mut pkg::ArchiveBuilder<'_>, name: &str| -> Result<()> {
-            if let Some(path) = named_file(&format!("-print-prog-name={name}")) {
-                builder.add_executable_and_deps(&self.env_vars, &path)?;
-            }
-            Ok(())
-        };
-        let add_named_file = |builder: &mut pkg::ArchiveBuilder<'_>, name: &str| -> Result<()> {
-            if let Some(path) = named_file(&format!("-print-file-name={name}")) {
-                builder.add_file(&self.env_vars, path)?;
-            }
-            Ok(())
-        };
-
-        let mut add_default_files = || -> Result<()> {
-            // Add basic |as| and |objcopy| programs.
-            add_named_prog(&mut package_builder, "as")?;
-            add_named_prog(&mut package_builder, "objcopy")?;
-
-            // Linker configuration.
-            if Path::new("/etc/ld.so.cache").is_file() {
-                package_builder.add_file(&self.env_vars, "/etc/ld.so.cache")?;
-            }
-
-            Ok(())
-        };
-
-        // Compiler-specific handling
-        match self.kind {
-            CCompilerKind::Clang => {
-                add_default_files()?;
-                #[cfg(not(target_os = "windows"))]
-                package_builder.add_dir(Path::new("/tmp"))?;
-                package_builder.add_executable_and_deps(&self.env_vars, &self.executable)?;
-                // Clang uses internal header files, so add them.
-                if let Some(limits_h) = named_file("-print-file-name=include/limits.h") {
-                    info!("limits_h = {}", limits_h.display());
-                    package_builder.add_dir_contents(&self.env_vars, limits_h.parent().unwrap())?;
-                }
-            }
-
-            CCompilerKind::Gcc => {
-                // Various external programs / files which may be needed by gcc
-                add_default_files()?;
-                #[cfg(not(target_os = "windows"))]
-                package_builder.add_dir(Path::new("/tmp"))?;
-                package_builder.add_executable_and_deps(&self.env_vars, &self.executable)?;
-                add_named_prog(&mut package_builder, "cc1")?;
-                add_named_prog(&mut package_builder, "cc1plus")?;
-                add_named_file(&mut package_builder, "liblto_plugin.so")?;
-            }
-
-            CCompilerKind::Msvc => {
-                use crate::util::OsStrExt;
-                // cl.exe
-                package_builder.add_executable_and_deps(&self.env_vars, &self.executable)?;
-
-                if let Some(dir) = self.executable.parent() {
-                    // mspdbcmf.exe
-                    // mspdbsrv.exe
-                    for exe in [
-                        format!("mspdbcmf{}", std::env::consts::EXE_SUFFIX),
-                        format!("mspdbsrv{}", std::env::consts::EXE_SUFFIX),
-                    ] {
-                        package_builder.add_executable_and_deps(&self.env_vars, dir.join(exe))?;
-                    }
-
-                    let dll_prefixes = [
-                        "c1",
-                        "c2",
-                        "mspdbcore",
-                        "mspdbst",
-                        "tbbmalloc",
-                        // msobj140.dll
-                        "msobj",
-                        // mspdb140.dll
-                        "mspdb",
-                        // msvcp140.dll
-                        "msvcp",
-                        // vcruntime140.dll
-                        // vcruntime140_1.dll
-                        "vcruntime",
-                        // 1033/clui.dll
-                        "clui",
-                        // 1033/mspdbcmfui.dll
-                        "mspdbcmfui",
-                    ];
-
-                    let paths = walkdir::WalkDir::new(dir)
-                        .min_depth(1)
-                        .max_depth(2)
-                        .into_iter()
-                        .filter_map(|e| e.ok())
-                        .filter_map(|e| {
-                            if e.file_type().is_file()
-                                && let file_name = e.file_name().to_ascii_lowercase()
-                                && file_name.ends_with(std::env::consts::DLL_SUFFIX)
-                            {
-                                Some((file_name, e.path().to_owned()))
-                            } else {
-                                None
-                            }
-                        })
-                        .filter_map(|(file_name, file_path)| {
-                            if dll_prefixes
-                                .iter()
-                                .any(|prefix| file_name.starts_with(prefix))
-                            {
-                                Some(file_path)
-                            } else {
-                                None
-                            }
-                        });
-
-                    for path in paths {
-                        package_builder.add_executable_and_deps(&self.env_vars, &path)?;
-                    }
-                }
-            }
-
-            CCompilerKind::Nvhpc => {
-                // Various programs called by the nvc/nvc++ front end.
-                let _ = add_default_files();
-                #[cfg(not(target_os = "windows"))]
-                package_builder.add_dir(Path::new("/tmp"))?;
-
-                // Handle NVHPC's mpicc/mpic++ compiler wrappers
-                let executable = if let Some(executable) = named_file("-showme:command") {
-                    package_builder.add_executable_and_deps(&self.env_vars, &executable)?;
-
-                    // Handle NVHPC's symlinks of `mpic++ -> bin/env.sh` where `env.sh`
-                    // is a wrapper to the real `mpic++` executable at `bin/.bin/mpic++`
-                    if let Err(orig_err) =
-                        package_builder.add_executable_and_deps(&self.env_vars, &self.executable)
-                    {
-                        if let Some(exe_dir) = self.executable.parent() {
-                            let dot_bin_dir = if let Ok(path) = self.executable.read_link() {
-                                exe_dir.join(path).parent().map(|p| p.join(".bin"))
-                            } else {
-                                Some(exe_dir).map(|p| p.join(".bin"))
-                            };
-                            if let Some(real_exe) = dot_bin_dir
-                                .and_then(|p| self.executable.file_name().map(|name| p.join(name)))
-                            {
-                                if !real_exe.exists() {
-                                    return Err(orig_err);
-                                }
-                                // Symlink `bin/mpic++` -> `bin/.bin/mpic++`
-                                package_builder.add_link(&self.executable, &real_exe)?;
-                                package_builder
-                                    .add_executable_and_deps(&self.env_vars, &real_exe)?;
-                            }
-                        } else {
-                            return Err(orig_err);
-                        }
-                    }
-                    executable
-                } else {
-                    // If `-showme:command` fails, self.executable is nvc/nvc++
-                    package_builder.add_executable_and_deps(&self.env_vars, &self.executable)?;
-                    self.executable.clone()
-                };
-
-                // One function instead of a flat_map per list keeps to one copy of the
-                // iterator code.
-                fn push_joined(out: &mut Vec<PathBuf>, roots: &[PathBuf], names: &[&str]) {
-                    for root in roots {
-                        for name in names {
-                            out.push(root.join(name));
-                        }
-                    }
-                }
-
-                let (contents, dirs, mut files): (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) = {
-                    use futures::{AsyncBufReadExt, future, io::BufReader};
-                    use std::process::Stdio;
-
-                    let mut child = tokio::process::Command::new(&executable)
-                        .arg("-show")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()?;
-
-                    let info = child.stdout.take().unwrap();
-                    let info = BufReader::new(info.compat());
-
-                    // DEFCPPINC      These dirs just need to exist
-                    // DEFSTDINC      These dirs just need to exist
-                    // GCCINC         These dirs just need to exist
-                    // GPPDIR         These dirs just need to exist
-                    // STDINC         These dirs just need to exist
-                    // SYSTEMINC      These dirs just need to exist
-                    // NVCOMPILER                                         =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7
-                    // COMPBIN        Compiler binary directory           =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/bin
-                    // COMPLIB        Compiler library directory          =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/lib
-                    // CCOMPDIR       Directory containing the C compiler =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/bin/tools
-                    // CPPCOMPDIR     Directory containing the C compiler =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/bin/tools
-                    // COMPINCDIRFULL                                     =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/include /opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/include-stdexec
-                    // CUDAROOT       (sometimes not set)                 =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/12.9
-                    // DCUDADIR                                           =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/
-                    // USECUDAROOT                                        =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/
-                    // CUDADIR                                            =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/12.9/bin
-                    // CUDALIBDIR                                         =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/12.9/lib64
-                    // LLVMBINDIR     Directory containing LLVM tools     =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/share/llvm/bin
-                    // DEFCUDAVERSIONVAL                                  =12.9
-                    // DEFCUDAVERSION                                     =12.9
-
-                    let lines = info
-                        .lines()
-                        .try_filter(|line| future::ready(line.len() >= 14 && line.contains('=')))
-                        .try_filter_map(|line| {
-                            future::ok(match &line[0..14] {
-                                "CCOMPDIR      " | // .
-                                "COMPBIN       " | // .
-                                "COMPINCDIRFULL" | // .
-                                "COMPLIB       " | // .
-                                "CPPCOMPDIR    " | // .
-                                "CUDADIR       " | // .
-                                "CUDALIBDIR    " | // .
-                                "CUDAROOT      " | // .
-                                "DCUDADIR      " | // .
-                                "DEFCPPINC     " | // .
-                                "DEFSTDINC     " | // .
-                                "GCCINC        " | // .
-                                "GPPDIR        " | // .
-                                "LLVMBINDIR    " | // .
-                                "NVCOMPILER    " | // .
-                                "STDINC        " | // .
-                                "SYSTEMINC     " | // .
-                                "USECUDAROOT   " | // .
-                                "DEFCUDAVERSION" => {
-                                    Some(line)
-                                }
-                                _ => None,
-                            })
-                        })
-                        .try_collect::<Vec<_>>()
-                        .await?;
-
-                    // Search for the CUDA version first
-                    let cuda_version = lines.iter().find_map(|line| match &line[0..14] {
-                        "DEFCUDAVERSION" => {
-                            line.split_once('=').map(|(_, ver)| ver.trim().to_owned())
-                        }
-                        _ => None,
-                    });
-
-                    lines
-                        .into_iter()
-                        .filter_map(|line| {
-                            let name_and_dirs = line.split_once('=').map(|(name, dirs)| {
-                                // `name` is the left-hand side of the '=', i.e. "NAME    Description of NAME "
-                                //
-                                //  There's always a space after NAME so it's safe to use `split_once(' ')`,
-                                //  but I'm being defensive in case a future version of NVHPC emits lines
-                                //  without any spaces between the name and value (like "NAME=/foo/bar")
-                                //
-                                // `dirs` is the right-hand side of the '=', i.e. "/foo/bar /foo/baz"
-                                let (name, _) = name.split_once(' ').unwrap_or((name, ""));
-                                (
-                                    name.trim().to_owned(),
-                                    dirs.trim()
-                                        .split(' ')
-                                        .map(|s| s.trim())
-                                        .map(PathBuf::from)
-                                        .collect::<Vec<_>>(),
-                                )
-                            });
-
-                            name_and_dirs.and_then(|(name, dirs)| {
-                                match &name[..] {
-                                    "DCUDADIR" | "USECUDAROOT" => {
-                                        // Append the CUDA version to these paths since they don't have them.
-                                        // This is important if CUDAROOT isn't set.
-                                        cuda_version.as_ref().map(|cuda_version| {
-                                            (
-                                                name,
-                                                dirs.into_iter()
-                                                    .flat_map(|dir| {
-                                                        [dir.as_path().join(cuda_version), dir]
-                                                    })
-                                                    .collect::<Vec<_>>(),
-                                            )
-                                        })
-                                    }
-                                    _ => Some((name, dirs)),
-                                }
-                            })
-                        })
-                        .map(|(name, dirs)| {
-                            let mut contents = vec![];
-                            let mut files = vec![];
-
-                            match &name[..] {
-                                "NVCOMPILER" => {
-                                    files.extend(dirs.iter().flat_map(|root| {
-                                        use crate::util::OsStrExt;
-                                        walkdir::WalkDir::new(root)
-                                            .follow_links(true)
-                                            .same_file_system(true)
-                                            .into_iter()
-                                            .filter_map_ok(|e| {
-                                                if e.file_type().is_file() {
-                                                    let name = e.file_name();
-                                                    None
-                                                        // rcfiles
-                                                        .or(name.ends_with("rc").then_some(true))
-                                                        .or(name.ends_with(".bc").then_some(true))
-                                                        // mpic++-wrapper-data.txt
-                                                        .or(name
-                                                            .ends_with("-wrapper-data.txt")
-                                                            .then_some(true))
-                                                        .or(name
-                                                            .ends_with("help-opal-wrapper.txt")
-                                                            .then_some(true))
-                                                        .map(|_| e.into_path())
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .filter_map(|r| r.ok())
-                                    }));
-                                }
-                                "COMPBIN" => {
-                                    push_joined(&mut contents, &dirs, &["rcfiles"]);
-                                }
-                                "COMPLIB" => {
-                                    push_joined(
-                                        &mut files,
-                                        &dirs,
-                                        &[
-                                            "acc_init_link_cuda.o",
-                                            "cuda_init_register_end.o",
-                                            "init_pgpf.o",
-                                            "libmem.il",
-                                            "nvhpc.ld",
-                                            "nvhpc.syms",
-                                        ],
-                                    );
-                                }
-                                "CCOMPDIR" | "CPPCOMPDIR" => {
-                                    // Add everything under `compilers/bin/tools`
-                                    contents.extend_from_slice(dirs.as_slice());
-                                }
-                                "COMPINCDIRFULL" => {
-                                    // NVHPC uses internal LLVM header files, so add them.
-                                    contents.extend_from_slice(dirs.as_slice());
-                                }
-                                "CUDAROOT" | "DCUDADIR" | "USECUDAROOT" => {
-                                    push_joined(&mut files, &dirs, &["nvvm/bin/cicc"]);
-                                    push_joined(
-                                        &mut files,
-                                        &dirs,
-                                        &["include/cuda.h", "nvvm/lib64/libnvvm.so"],
-                                    );
-                                }
-                                "CUDADIR" => {
-                                    push_joined(
-                                        &mut files,
-                                        &dirs,
-                                        &[
-                                            "bin2c",
-                                            "cudafe++",
-                                            "fatbinary",
-                                            "nvlink",
-                                            "nvprune",
-                                            "ptxas",
-                                        ],
-                                    );
-                                    push_joined(&mut files, &dirs, &["nvcc.profile"]);
-                                }
-                                "CUDALIBDIR" => {}
-                                "LLVMBINDIR" => {
-                                    push_joined(
-                                        &mut files,
-                                        &dirs,
-                                        &["llc", "opt", "llvm-as", "llvm-link", "llvm-mc"],
-                                    );
-                                }
-                                _ => {}
-                            }
-
-                            (contents, dirs, files)
-                        })
-                        .fold((vec![], vec![], vec![]), |mut acc, res| {
-                            acc.0.extend(res.0);
-                            acc.1.extend(res.1);
-                            acc.2.extend(res.2);
-                            acc
-                        })
-                };
-
-                if let Ok(as_path) = crate::util::which(OsStr::new("as")) {
-                    files.push(as_path);
-                }
-
-                for path in dirs.into_iter().filter(|p| p.exists()) {
-                    if path.is_dir() {
-                        let _ = package_builder
-                            .add_dir(path.clone())
-                            .map_err(|e| trace!("add_dir error {path:?}: {e:?}"));
-                    }
-                }
-
-                for path in files.into_iter().filter(|p| p.exists()) {
-                    if path.is_file() || path.is_symlink() {
-                        let _ = package_builder
-                            .add_file(&self.env_vars, path.clone())
-                            .map_err(|e| trace!("add_file error {path:?}: {e:?}"));
-                    }
-                }
-
-                for path in contents.into_iter().filter(|p| p.exists()) {
-                    if path.is_dir() {
-                        let _ = package_builder
-                            .add_dir_contents(&self.env_vars, &path)
-                            .map_err(|e| trace!("add_dir_contents error {path:?}: {e:?}"));
-                    }
-                }
-            }
-
-            CCompilerKind::Tileiras => {
-                use is_executable::IsExecutable;
-                use std::env::consts::{DLL_PREFIX, DLL_SUFFIX, EXE_SUFFIX};
-                #[cfg(not(target_os = "windows"))]
-                package_builder.add_dir(Path::new("/tmp"))?;
-                package_builder.add_executable_and_deps(&self.env_vars, &self.executable)?;
-
-                let mut base = self.executable.as_path().parent();
-                let mut ptxas = OsString::new();
-                ptxas.push("ptxas");
-                ptxas.push(EXE_SUFFIX);
-
-                // Find ptxas next to tileiras
-                let ptxas = base
-                    .map(|bin| bin.join(&ptxas))
-                    .filter(|ptxas| ptxas.is_executable())
-                    .or_else(|| {
-                        // Fallback to finding ptxas from the path
-                        let env_path = self
-                            .env_vars
-                            .iter()
-                            .find(|(k, _)| k == "PATH")
-                            .map(|(_, v)| v.as_os_str());
-
-                        crate::util::which_in(&ptxas, env_path, Path::new("")).ok()
-                    });
-
-                if let Some(ptxas) = ptxas {
-                    package_builder.add_executable_and_deps(&self.env_vars, &ptxas)?;
-                }
-
-                // Find nvvm/lib64/libnvvm.so
-                let libnvvm = OsString::from(format!("{DLL_PREFIX}nvvm{DLL_SUFFIX}"));
-
-                while let Some(root) = base {
-                    let libnvvm = walkdir::WalkDir::new(root)
-                        .contents_first(true)
-                        .into_iter()
-                        .find_map(|entry| {
-                            let entry = entry.ok()?;
-                            if entry.file_type().is_dir() {
-                                None
-                            } else if let Some(name) = entry.path().components().next_back() {
-                                let name = name.as_os_str();
-                                let found = name == libnvvm.as_os_str();
-                                if found {
-                                    Some(entry.path().to_owned())
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        });
-
-                    if let Some(path) = libnvvm {
-                        package_builder.add_file(&self.env_vars, path)?;
-                        break;
-                    }
-
-                    base = root.parent();
-                }
-            }
-            _ => {
-                #[cfg(not(target_os = "windows"))]
-                package_builder.add_dir(Path::new("/tmp"))?;
-                package_builder.add_executable_and_deps(&self.env_vars, &self.executable)?;
-            }
-        }
-
-        // Return the builder so the archive can be lazily created, depending
-        // on whether or not the scheduler reports it already has the toolchain
-        package_builder.build()
-    }
 }
 
 /// The file name of `input` to put in the hash key, if any.
@@ -2750,7 +2030,7 @@ impl<'a> HashKeyParams<'a> {
         };
 
         // Canonicalize and hash the dependencies on a background thread
-        let entries = crate::util::spawn_blocking_on(runtime, {
+        let entries = util::spawn_blocking_on(runtime, {
             let cwd = self.cwd.to_owned();
             let out_pretty = self.parsed_args.output_pretty().into_owned();
             move || {
@@ -2785,39 +2065,728 @@ impl<'a> HashKeyParams<'a> {
     }
 }
 
-#[allow(non_camel_case_types)]
-#[derive(Clone, Deserialize, Serialize)]
-pub struct P1689r5_JSON {
-    pub version: u8,
-    pub revision: u8,
-    #[serde(default)]
-    pub rules: Vec<P1689r5_Rule>,
+// Helper to use -print-file-name and -print-prog-name to look up
+// files by path.
+pub fn named_file(executable: &Path, arg: &str) -> Option<PathBuf> {
+    let mut output = std::process::Command::new(executable)
+        .arg(arg)
+        .output()
+        .ok()?;
+    debug!(
+        "{} {arg} output:\n{}\n===\n{}",
+        executable.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    if !output.status.success() {
+        debug!("exit failure");
+        return None;
+    }
+
+    // Remove the trailing newline (if present)
+    if output.stdout.last() == Some(&b'\n') {
+        output.stdout.pop();
+    }
+
+    // Create our PathBuf from the raw bytes.  Assume that relative
+    // paths can be found via PATH.
+    let path = util::bytes_to_path(output.stdout).ok()?;
+    if path.is_absolute() {
+        Some(path.into_owned())
+    } else {
+        util::which(path.as_os_str()).ok()
+    }
 }
 
-#[allow(non_camel_case_types)]
-#[derive(Clone, Deserialize, Serialize)]
-pub struct P1689r5_Rule {
-    #[serde(rename = "primary-output")]
-    pub primary_output: String,
-    #[serde(default)]
-    pub outputs: Vec<String>,
-    #[serde(default)]
-    pub provides: Vec<P1689r5_Dep>,
-    #[serde(default)]
-    pub requires: Vec<P1689r5_Dep>,
+#[allow(unused)]
+struct CInputsPackager<I: CCompilerImpl, T: CommandCreatorSync> {
+    parsed_args: ParsedArguments,
+    output_dirs: Vec<PathBuf>,
+    dist_files: Vec<PathBuf>,
+    env_vars: Vec<(OsString, OsString)>,
+    deps_args: Option<GetDependenciesArgs<I, T>>,
+    obj_key: String,
 }
 
-#[allow(non_camel_case_types)]
-#[derive(Clone, Deserialize, Serialize)]
-pub struct P1689r5_Dep {
-    #[serde(default, rename = "logical-name")]
-    pub logical_name: String,
-    #[serde(default, rename = "source-path")]
-    pub source_path: String,
-    #[serde(default, rename = "lookup-method")]
-    pub lookup_method: String,
-    #[serde(default, rename = "unique-on-source-path")]
-    pub unique_on_source_path: bool,
+#[allow(unused)]
+struct CToolchainPackager {
+    env_vars: Vec<(OsString, OsString)>,
+    executable: PathBuf,
+    kind: CCompilerKind,
+    extra_files: Vec<PathBuf>,
+}
+
+#[cfg(feature = "dist-client")]
+mod dist_c {
+    use super::*;
+
+    async fn get_dependencies_dist<I, T>(
+        obj_key: &str,
+        args: GetDependenciesArgs<I, T>,
+    ) -> Result<Vec<PathBuf>>
+    where
+        I: CCompilerImpl,
+        T: CommandCreatorSync,
+    {
+        let deps_time = Instant::now();
+        let runtime = args.runtime.clone();
+        let storage = args.service.storage.clone();
+        let cache_write_timeout = args.service.cache_write_timeout;
+        let out_pretty = args.parsed_args.output_pretty().into_owned();
+
+        let (deps, _) = get_dependencies(&GetDependenciesArgs {
+            dist_compile: true,
+            ..args
+        })
+        .await?;
+
+        let deps_time = deps_time.elapsed();
+        trace!(
+            "[{out_pretty}]: get dist deps time: {}",
+            fmt_duration_as_secs(&deps_time)
+        );
+
+        let dist_files = deps
+            .dependencies
+            .sources
+            .iter()
+            .map(|meta| PathBuf::from(&meta.path))
+            .collect::<Vec<_>>();
+
+        if !obj_key.is_empty() && (obj_key != deps.obj_key || deps.write_to_storage) {
+            // If the dependencies cache entry is new or was updated, write it back to
+            // storage.
+            // This happens if the LRU order changes, or if time macros were found and
+            // the entry's includes were updated to match the current ctimes/mtimes.
+            // See [`SourceFileDeps::test_dependencies`].
+            //
+            // Immediately drive the dependency cache write so it
+            // runs concurrently to the compilation.
+            util::spawn_detached_on(
+                &runtime,
+                put_dependencies(
+                    obj_key.to_owned(),
+                    deps,
+                    storage,
+                    out_pretty,
+                    cache_write_timeout,
+                ),
+            );
+        }
+
+        Ok(dist_files)
+    }
+
+    impl CToolchainPackager {
+        pub fn named_file(exe: &Path, arg: &str) -> Option<PathBuf> {
+            named_file(exe, arg)
+        }
+    }
+
+    #[async_trait]
+    impl<I: CCompilerImpl, T: CommandCreatorSync> pkg::InputsPackager for CInputsPackager<I, T> {
+        async fn describe_inputs(
+            self: Box<Self>,
+            path_transformer: &mut dist::PathTransformer,
+        ) -> Result<(dist::ArchiveContents, BTreeMap<String, dist::JobInput>)> {
+            let CInputsPackager {
+                parsed_args,
+                output_dirs,
+                mut dist_files,
+                env_vars,
+                deps_args,
+                obj_key,
+            } = *self;
+
+            if let Some(deps_args) = deps_args {
+                dist_files.extend(get_dependencies_dist(&obj_key, deps_args).await?);
+            }
+
+            let (contents, inputs, pt) = util::spawn_blocking({
+                let mut pt = path_transformer.clone();
+                move || {
+                    let mut package = pkg::ArchiveBuilder::new(&mut pt);
+
+                    // Add the input files and dependencies
+                    for paths in [
+                        &output_dirs[..],
+                        &dist_files[..],
+                        &parsed_args.extra_dist_files[..],
+                    ] {
+                        for path in paths {
+                            package.add_path(&env_vars, path)?;
+                        }
+                    }
+
+                    // Get the inputs after simplifying and transforming paths
+                    let contents = package.describe()?;
+
+                    Ok::<_, anyhow::Error>((contents, BTreeMap::new(), pt))
+                }
+            })
+            .await??;
+
+            *path_transformer = pt;
+
+            Ok::<_, anyhow::Error>((contents, inputs))
+        }
+    }
+
+    #[cfg(dist_client_toolchains)]
+    mod toolchain {
+        use super::*;
+
+        #[async_trait]
+        impl pkg::ToolchainPackager for CToolchainPackager {
+            async fn package(
+                self: Box<Self>,
+                path_transformer: &mut dist::PathTransformer,
+            ) -> Result<Arc<dyn pkg::ArchivePackager>> {
+                use itertools::Itertools;
+                use tokio_util::compat::TokioAsyncReadCompatExt;
+
+                debug!(
+                    "Packaging toolchain for executable {:?}",
+                    self.executable.display()
+                );
+                let mut package_builder = pkg::ArchiveBuilder::new(path_transformer);
+
+                // Add gcc implicit specfiles
+                for path in self.extra_files.iter() {
+                    package_builder.add_path(&self.env_vars, path)?;
+                }
+
+                // Helper to use -print-file-name and -print-prog-name to look up
+                // files by path.
+                let named_file = |arg: &str| Self::named_file(&self.executable, arg);
+
+                // Helper to add a named file/program by to the package.
+                // We ignore the case where the file doesn't exist, as we don't need it.
+                let add_named_prog =
+                    |builder: &mut pkg::ArchiveBuilder<'_>, name: &str| -> Result<()> {
+                        if let Some(path) = named_file(&format!("-print-prog-name={name}")) {
+                            builder.add_executable_and_deps(&self.env_vars, &path)?;
+                        }
+                        Ok(())
+                    };
+                let add_named_file =
+                    |builder: &mut pkg::ArchiveBuilder<'_>, name: &str| -> Result<()> {
+                        if let Some(path) = named_file(&format!("-print-file-name={name}")) {
+                            builder.add_file(&self.env_vars, path)?;
+                        }
+                        Ok(())
+                    };
+
+                let mut add_default_files = || -> Result<()> {
+                    // Add basic |as| and |objcopy| programs.
+                    add_named_prog(&mut package_builder, "as")?;
+                    add_named_prog(&mut package_builder, "objcopy")?;
+
+                    // Linker configuration.
+                    if Path::new("/etc/ld.so.cache").is_file() {
+                        package_builder.add_file(&self.env_vars, "/etc/ld.so.cache")?;
+                    }
+
+                    Ok(())
+                };
+
+                // Compiler-specific handling
+                match self.kind {
+                    CCompilerKind::Clang => {
+                        add_default_files()?;
+                        #[cfg(not(target_os = "windows"))]
+                        package_builder.add_dir(Path::new("/tmp"))?;
+                        package_builder
+                            .add_executable_and_deps(&self.env_vars, &self.executable)?;
+                        // Clang uses internal header files, so add them.
+                        if let Some(limits_h) = named_file("-print-file-name=include/limits.h") {
+                            info!("limits_h = {}", limits_h.display());
+                            package_builder
+                                .add_dir_contents(&self.env_vars, limits_h.parent().unwrap())?;
+                        }
+                    }
+
+                    CCompilerKind::Gcc => {
+                        // Various external programs / files which may be needed by gcc
+                        add_default_files()?;
+                        #[cfg(not(target_os = "windows"))]
+                        package_builder.add_dir(Path::new("/tmp"))?;
+                        package_builder
+                            .add_executable_and_deps(&self.env_vars, &self.executable)?;
+                        add_named_prog(&mut package_builder, "cc1")?;
+                        add_named_prog(&mut package_builder, "cc1plus")?;
+                        add_named_file(&mut package_builder, "liblto_plugin.so")?;
+                    }
+
+                    CCompilerKind::Msvc => {
+                        use util::OsStrExt;
+                        // cl.exe
+                        package_builder
+                            .add_executable_and_deps(&self.env_vars, &self.executable)?;
+
+                        if let Some(dir) = self.executable.parent() {
+                            // mspdbcmf.exe
+                            // mspdbsrv.exe
+                            for exe in [
+                                format!("mspdbcmf{}", std::env::consts::EXE_SUFFIX),
+                                format!("mspdbsrv{}", std::env::consts::EXE_SUFFIX),
+                            ] {
+                                package_builder
+                                    .add_executable_and_deps(&self.env_vars, dir.join(exe))?;
+                            }
+
+                            let dll_prefixes = [
+                                "c1",
+                                "c2",
+                                "mspdbcore",
+                                "mspdbst",
+                                "tbbmalloc",
+                                // msobj140.dll
+                                "msobj",
+                                // mspdb140.dll
+                                "mspdb",
+                                // msvcp140.dll
+                                "msvcp",
+                                // vcruntime140.dll
+                                // vcruntime140_1.dll
+                                "vcruntime",
+                                // 1033/clui.dll
+                                "clui",
+                                // 1033/mspdbcmfui.dll
+                                "mspdbcmfui",
+                            ];
+
+                            let paths = walkdir::WalkDir::new(dir)
+                                .min_depth(1)
+                                .max_depth(2)
+                                .into_iter()
+                                .filter_map(|e| e.ok())
+                                .filter_map(|e| {
+                                    if e.file_type().is_file()
+                                        && let file_name = e.file_name().to_ascii_lowercase()
+                                        && file_name.ends_with(std::env::consts::DLL_SUFFIX)
+                                    {
+                                        Some((file_name, e.path().to_owned()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .filter_map(|(file_name, file_path)| {
+                                    if dll_prefixes
+                                        .iter()
+                                        .any(|prefix| file_name.starts_with(prefix))
+                                    {
+                                        Some(file_path)
+                                    } else {
+                                        None
+                                    }
+                                });
+
+                            for path in paths {
+                                package_builder.add_executable_and_deps(&self.env_vars, &path)?;
+                            }
+                        }
+                    }
+
+                    CCompilerKind::Nvhpc => {
+                        // Various programs called by the nvc/nvc++ front end.
+                        let _ = add_default_files();
+                        #[cfg(not(target_os = "windows"))]
+                        package_builder.add_dir(Path::new("/tmp"))?;
+
+                        // Handle NVHPC's mpicc/mpic++ compiler wrappers
+                        let executable = if let Some(executable) = named_file("-showme:command") {
+                            package_builder.add_executable_and_deps(&self.env_vars, &executable)?;
+
+                            // Handle NVHPC's symlinks of `mpic++ -> bin/env.sh` where `env.sh`
+                            // is a wrapper to the real `mpic++` executable at `bin/.bin/mpic++`
+                            if let Err(orig_err) = package_builder
+                                .add_executable_and_deps(&self.env_vars, &self.executable)
+                            {
+                                if let Some(exe_dir) = self.executable.parent() {
+                                    let dot_bin_dir = if let Ok(path) = self.executable.read_link()
+                                    {
+                                        exe_dir.join(path).parent().map(|p| p.join(".bin"))
+                                    } else {
+                                        Some(exe_dir).map(|p| p.join(".bin"))
+                                    };
+                                    if let Some(real_exe) = dot_bin_dir.and_then(|p| {
+                                        self.executable.file_name().map(|name| p.join(name))
+                                    }) {
+                                        if !real_exe.exists() {
+                                            return Err(orig_err);
+                                        }
+                                        // Symlink `bin/mpic++` -> `bin/.bin/mpic++`
+                                        package_builder.add_link(&self.executable, &real_exe)?;
+                                        package_builder
+                                            .add_executable_and_deps(&self.env_vars, &real_exe)?;
+                                    }
+                                } else {
+                                    return Err(orig_err);
+                                }
+                            }
+                            executable
+                        } else {
+                            // If `-showme:command` fails, self.executable is nvc/nvc++
+                            package_builder
+                                .add_executable_and_deps(&self.env_vars, &self.executable)?;
+                            self.executable.clone()
+                        };
+
+                        // One function instead of a flat_map per list keeps to one copy of the
+                        // iterator code.
+                        fn push_joined(out: &mut Vec<PathBuf>, roots: &[PathBuf], names: &[&str]) {
+                            for root in roots {
+                                for name in names {
+                                    out.push(root.join(name));
+                                }
+                            }
+                        }
+
+                        let (contents, dirs, mut files): (
+                            Vec<PathBuf>,
+                            Vec<PathBuf>,
+                            Vec<PathBuf>,
+                        ) = {
+                            use futures::{AsyncBufReadExt, future, io::BufReader};
+                            use std::process::Stdio;
+
+                            let mut child = tokio::process::Command::new(&executable)
+                                .arg("-show")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::piped())
+                                .spawn()?;
+
+                            let info = child.stdout.take().unwrap();
+                            let info = BufReader::new(info.compat());
+
+                            // DEFCPPINC      These dirs just need to exist
+                            // DEFSTDINC      These dirs just need to exist
+                            // GCCINC         These dirs just need to exist
+                            // GPPDIR         These dirs just need to exist
+                            // STDINC         These dirs just need to exist
+                            // SYSTEMINC      These dirs just need to exist
+                            // NVCOMPILER                                         =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7
+                            // COMPBIN        Compiler binary directory           =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/bin
+                            // COMPLIB        Compiler library directory          =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/lib
+                            // CCOMPDIR       Directory containing the C compiler =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/bin/tools
+                            // CPPCOMPDIR     Directory containing the C compiler =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/bin/tools
+                            // COMPINCDIRFULL                                     =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/include /opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/include-stdexec
+                            // CUDAROOT       (sometimes not set)                 =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/12.9
+                            // DCUDADIR                                           =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/
+                            // USECUDAROOT                                        =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/
+                            // CUDADIR                                            =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/12.9/bin
+                            // CUDALIBDIR                                         =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/cuda/12.9/lib64
+                            // LLVMBINDIR     Directory containing LLVM tools     =/opt/nvidia/hpc_sdk/Linux_x86_64/25.7/compilers/share/llvm/bin
+                            // DEFCUDAVERSIONVAL                                  =12.9
+                            // DEFCUDAVERSION                                     =12.9
+
+                            let lines = info
+                                .lines()
+                                .try_filter(|line| {
+                                    future::ready(line.len() >= 14 && line.contains('='))
+                                })
+                                .try_filter_map(|line| {
+                                    future::ok(match &line[0..14] {
+                                "CCOMPDIR      " | // .
+                                "COMPBIN       " | // .
+                                "COMPINCDIRFULL" | // .
+                                "COMPLIB       " | // .
+                                "CPPCOMPDIR    " | // .
+                                "CUDADIR       " | // .
+                                "CUDALIBDIR    " | // .
+                                "CUDAROOT      " | // .
+                                "DCUDADIR      " | // .
+                                "DEFCPPINC     " | // .
+                                "DEFSTDINC     " | // .
+                                "GCCINC        " | // .
+                                "GPPDIR        " | // .
+                                "LLVMBINDIR    " | // .
+                                "NVCOMPILER    " | // .
+                                "STDINC        " | // .
+                                "SYSTEMINC     " | // .
+                                "USECUDAROOT   " | // .
+                                "DEFCUDAVERSION" => {
+                                    Some(line)
+                                }
+                                _ => None,
+                            })
+                                })
+                                .try_collect::<Vec<_>>()
+                                .await?;
+
+                            // Search for the CUDA version first
+                            let cuda_version = lines.iter().find_map(|line| match &line[0..14] {
+                                "DEFCUDAVERSION" => {
+                                    line.split_once('=').map(|(_, ver)| ver.trim().to_owned())
+                                }
+                                _ => None,
+                            });
+
+                            lines
+                                .into_iter()
+                                .filter_map(|line| {
+                                    let name_and_dirs = line.split_once('=').map(|(name, dirs)| {
+                                        // `name` is the left-hand side of the '=', i.e. "NAME    Description of NAME "
+                                        //
+                                        //  There's always a space after NAME so it's safe to use `split_once(' ')`,
+                                        //  but I'm being defensive in case a future version of NVHPC emits lines
+                                        //  without any spaces between the name and value (like "NAME=/foo/bar")
+                                        //
+                                        // `dirs` is the right-hand side of the '=', i.e. "/foo/bar /foo/baz"
+                                        let (name, _) = name.split_once(' ').unwrap_or((name, ""));
+                                        (
+                                            name.trim().to_owned(),
+                                            dirs.trim()
+                                                .split(' ')
+                                                .map(|s| s.trim())
+                                                .map(PathBuf::from)
+                                                .collect::<Vec<_>>(),
+                                        )
+                                    });
+
+                                    name_and_dirs.and_then(|(name, dirs)| {
+                                        match &name[..] {
+                                            "DCUDADIR" | "USECUDAROOT" => {
+                                                // Append the CUDA version to these paths since they don't have them.
+                                                // This is important if CUDAROOT isn't set.
+                                                cuda_version.as_ref().map(|cuda_version| {
+                                                    (
+                                                        name,
+                                                        dirs.into_iter()
+                                                            .flat_map(|dir| {
+                                                                [
+                                                                    dir.as_path()
+                                                                        .join(cuda_version),
+                                                                    dir,
+                                                                ]
+                                                            })
+                                                            .collect::<Vec<_>>(),
+                                                    )
+                                                })
+                                            }
+                                            _ => Some((name, dirs)),
+                                        }
+                                    })
+                                })
+                                .map(|(name, dirs)| {
+                                    let mut contents = vec![];
+                                    let mut files = vec![];
+
+                                    match &name[..] {
+                                        "NVCOMPILER" => {
+                                            files.extend(dirs.iter().flat_map(|root| {
+                                                use util::OsStrExt;
+                                                walkdir::WalkDir::new(root)
+                                                    .follow_links(true)
+                                                    .same_file_system(true)
+                                                    .into_iter()
+                                                    .filter_map_ok(|e| {
+                                                        if e.file_type().is_file() {
+                                                            let name = e.file_name();
+                                                            None
+                                                                // rcfiles
+                                                                .or(name
+                                                                    .ends_with("rc")
+                                                                    .then_some(true))
+                                                                .or(name
+                                                                    .ends_with(".bc")
+                                                                    .then_some(true))
+                                                                // mpic++-wrapper-data.txt
+                                                                .or(name
+                                                                    .ends_with("-wrapper-data.txt")
+                                                                    .then_some(true))
+                                                                .or(name
+                                                                    .ends_with(
+                                                                        "help-opal-wrapper.txt",
+                                                                    )
+                                                                    .then_some(true))
+                                                                .map(|_| e.into_path())
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                    .filter_map(|r| r.ok())
+                                            }));
+                                        }
+                                        "COMPBIN" => {
+                                            push_joined(&mut contents, &dirs, &["rcfiles"]);
+                                        }
+                                        "COMPLIB" => {
+                                            push_joined(
+                                                &mut files,
+                                                &dirs,
+                                                &[
+                                                    "acc_init_link_cuda.o",
+                                                    "cuda_init_register_end.o",
+                                                    "init_pgpf.o",
+                                                    "libmem.il",
+                                                    "nvhpc.ld",
+                                                    "nvhpc.syms",
+                                                ],
+                                            );
+                                        }
+                                        "CCOMPDIR" | "CPPCOMPDIR" => {
+                                            // Add everything under `compilers/bin/tools`
+                                            contents.extend_from_slice(dirs.as_slice());
+                                        }
+                                        "COMPINCDIRFULL" => {
+                                            // NVHPC uses internal LLVM header files, so add them.
+                                            contents.extend_from_slice(dirs.as_slice());
+                                        }
+                                        "CUDAROOT" | "DCUDADIR" | "USECUDAROOT" => {
+                                            push_joined(&mut files, &dirs, &["nvvm/bin/cicc"]);
+                                            push_joined(
+                                                &mut files,
+                                                &dirs,
+                                                &["include/cuda.h", "nvvm/lib64/libnvvm.so"],
+                                            );
+                                        }
+                                        "CUDADIR" => {
+                                            push_joined(
+                                                &mut files,
+                                                &dirs,
+                                                &[
+                                                    "bin2c",
+                                                    "cudafe++",
+                                                    "fatbinary",
+                                                    "nvlink",
+                                                    "nvprune",
+                                                    "ptxas",
+                                                ],
+                                            );
+                                            push_joined(&mut files, &dirs, &["nvcc.profile"]);
+                                        }
+                                        "CUDALIBDIR" => {}
+                                        "LLVMBINDIR" => {
+                                            push_joined(
+                                                &mut files,
+                                                &dirs,
+                                                &["llc", "opt", "llvm-as", "llvm-link", "llvm-mc"],
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+
+                                    (contents, dirs, files)
+                                })
+                                .fold((vec![], vec![], vec![]), |mut acc, res| {
+                                    acc.0.extend(res.0);
+                                    acc.1.extend(res.1);
+                                    acc.2.extend(res.2);
+                                    acc
+                                })
+                        };
+
+                        if let Ok(as_path) = util::which(OsStr::new("as")) {
+                            files.push(as_path);
+                        }
+
+                        for path in dirs.into_iter().filter(|p| p.exists()) {
+                            if path.is_dir() {
+                                let _ = package_builder
+                                    .add_dir(path.clone())
+                                    .map_err(|e| trace!("add_dir error {path:?}: {e:?}"));
+                            }
+                        }
+
+                        for path in files.into_iter().filter(|p| p.exists()) {
+                            if path.is_file() || path.is_symlink() {
+                                let _ = package_builder
+                                    .add_file(&self.env_vars, path.clone())
+                                    .map_err(|e| trace!("add_file error {path:?}: {e:?}"));
+                            }
+                        }
+
+                        for path in contents.into_iter().filter(|p| p.exists()) {
+                            if path.is_dir() {
+                                let _ = package_builder
+                                    .add_dir_contents(&self.env_vars, &path)
+                                    .map_err(|e| trace!("add_dir_contents error {path:?}: {e:?}"));
+                            }
+                        }
+                    }
+
+                    CCompilerKind::Tileiras => {
+                        use is_executable::IsExecutable;
+                        use std::env::consts::{DLL_PREFIX, DLL_SUFFIX, EXE_SUFFIX};
+                        #[cfg(not(target_os = "windows"))]
+                        package_builder.add_dir(Path::new("/tmp"))?;
+                        package_builder
+                            .add_executable_and_deps(&self.env_vars, &self.executable)?;
+
+                        let mut base = self.executable.as_path().parent();
+                        let mut ptxas = OsString::new();
+                        ptxas.push("ptxas");
+                        ptxas.push(EXE_SUFFIX);
+
+                        // Find ptxas next to tileiras
+                        let ptxas = base
+                            .map(|bin| bin.join(&ptxas))
+                            .filter(|ptxas| ptxas.is_executable())
+                            .or_else(|| {
+                                // Fallback to finding ptxas from the path
+                                let env_path = self
+                                    .env_vars
+                                    .iter()
+                                    .find(|(k, _)| k == "PATH")
+                                    .map(|(_, v)| v.as_os_str());
+
+                                util::which_in(&ptxas, env_path, Path::new("")).ok()
+                            });
+
+                        if let Some(ptxas) = ptxas {
+                            package_builder.add_executable_and_deps(&self.env_vars, &ptxas)?;
+                        }
+
+                        // Find nvvm/lib64/libnvvm.so
+                        let libnvvm = OsString::from(format!("{DLL_PREFIX}nvvm{DLL_SUFFIX}"));
+
+                        while let Some(root) = base {
+                            let libnvvm = walkdir::WalkDir::new(root)
+                                .contents_first(true)
+                                .into_iter()
+                                .find_map(|entry| {
+                                    let entry = entry.ok()?;
+                                    if entry.file_type().is_dir() {
+                                        None
+                                    } else if let Some(name) = entry.path().components().next_back()
+                                    {
+                                        let name = name.as_os_str();
+                                        let found = name == libnvvm.as_os_str();
+                                        if found {
+                                            Some(entry.path().to_owned())
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                });
+
+                            if let Some(path) = libnvvm {
+                                package_builder.add_file(&self.env_vars, path)?;
+                                break;
+                            }
+
+                            base = root.parent();
+                        }
+                    }
+                    _ => {
+                        #[cfg(not(target_os = "windows"))]
+                        package_builder.add_dir(Path::new("/tmp"))?;
+                        package_builder
+                            .add_executable_and_deps(&self.env_vars, &self.executable)?;
+                    }
+                }
+
+                // Return the builder so the archive can be lazily created, depending
+                // on whether or not the scheduler reports it already has the toolchain
+                package_builder.build()
+            }
+        }
+    }
 }
 
 #[cfg(test)]

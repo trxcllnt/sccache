@@ -28,6 +28,35 @@ fn main() {
                 feature = "dist-client",
                 feature = "dist-server"
             )
+        },
+        // Toolchain distribution is supported on x86_64/aarch64 Linux/FreeBSD/Windows
+        dist_client_toolchains: {
+            all(
+                feature = "dist-client",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64"
+                ),
+                any(
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "windows"
+                )
+            )
+        },
+        // Only supported on x86_64/aarch64 Linux/FreeBSD machines
+        sccache_dist_server: {
+            all(
+                feature = "dist-server",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64"
+                ),
+                any(
+                    target_os = "linux",
+                    target_os = "freebsd"
+                )
+            )
         }
     }
 }

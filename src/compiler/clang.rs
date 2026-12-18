@@ -87,6 +87,7 @@ impl CCompilerImpl for Clang {
     fn assembler_digest(&self) -> Option<&str> {
         self.assembler_digest.as_deref()
     }
+    #[cfg(feature = "dist-client")]
     fn extra_dist_files(&self) -> impl Iterator<Item = PathBuf> {
         self.extra_dist_files.iter().cloned()
     }

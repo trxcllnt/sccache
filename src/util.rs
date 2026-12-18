@@ -4637,7 +4637,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "dist-server", feature = "dist-client"))]
+    #[cfg(any_dist)]
     fn test_new_reqwest_client_installs_crypto_provider() {
         let _client = super::new_reqwest_client(None);
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());

@@ -659,65 +659,85 @@ fn parse_ldd_output(stdout: &str) -> Vec<PathBuf> {
         .collect::<Vec<_>>()
 }
 
-#[test]
-#[cfg(not(windows))]
-fn test_ldd_parse() {
-    let ubuntu_ls_output = "\tlinux-vdso.so.1 =>  (0x00007fffcfffe000)
-\tlibselinux.so.1 => /lib/x86_64-linux-gnu/libselinux.so.1 (0x00007f69caa6b000)
-\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f69ca6a1000)
-\tlibpcre.so.3 => /lib/x86_64-linux-gnu/libpcre.so.3 (0x00007f69ca431000)
-\tlibdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007f69ca22d000)
-\t/lib64/ld-linux-x86-64.so.2 (0x00007f69cac8d000)
-\tlibpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f69ca010000)
-";
-    assert_eq!(
-        parse_ldd_output(ubuntu_ls_output)
-            .iter()
-            .map(|p| p.to_str().unwrap())
-            .collect::<Vec<_>>(),
-        &[
-            "/lib/x86_64-linux-gnu/libselinux.so.1",
-            "/lib/x86_64-linux-gnu/libc.so.6",
-            "/lib/x86_64-linux-gnu/libpcre.so.3",
-            "/lib/x86_64-linux-gnu/libdl.so.2",
-            "/lib64/ld-linux-x86-64.so.2",
-            "/lib/x86_64-linux-gnu/libpthread.so.0",
-        ]
-    );
-}
+#[cfg(not(dist_client_toolchains))]
+mod toolchain_impl {
+    use super::*;
 
-#[test]
-#[cfg(not(windows))]
-fn test_ldd_parse_static() {
-    let static_outputs = &[
-        "\tstatically linked",    // glibc ldd output
-        "\tldd (0x7f79ef662000)", // musl ldd output
-    ];
-    for static_output in static_outputs {
-        assert_eq!(parse_ldd_output(static_output).len(), 0);
+    #[async_trait]
+    impl<T: Send + Sync> pkg::ToolchainPackager for T {
+        async fn package(
+            self: Box<Self>,
+            _: &mut dist::PathTransformer,
+        ) -> Result<Arc<dyn ArchivePackager>> {
+            bail!("Automatic packaging not supported on this platform")
+        }
     }
 }
 
-#[test]
-#[cfg(not(windows))]
-fn test_ldd_parse_v2_30() {
-    let archlinux_ls_output = "\tlinux-vdso.so.1 (0x00007ffddc1f6000)
-\tlibcap.so.2 => /usr/lib/libcap.so.2 (0x00007f4980989000)
-\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f69ca6a1000)
-\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f49807c2000)
-\t/lib64/ld-linux-x86-64.so.2 => /usr/lib64/ld-linux-x86-64.so.2 (0x00007f49809e9000)
-";
-    assert_eq!(
-        parse_ldd_output(archlinux_ls_output)
-            .iter()
-            .map(|p| p.to_str().unwrap())
-            .collect::<Vec<_>>(),
-        &[
-            "/usr/lib/libcap.so.2",
-            "/lib/x86_64-linux-gnu/libc.so.6",
-            "/usr/lib/libc.so.6",
-            "/lib64/ld-linux-x86-64.so.2",
-            "/usr/lib64/ld-linux-x86-64.so.2",
-        ]
-    );
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn test_ldd_parse() {
+        let ubuntu_ls_output = "\tlinux-vdso.so.1 =>  (0x00007fffcfffe000)
+    \tlibselinux.so.1 => /lib/x86_64-linux-gnu/libselinux.so.1 (0x00007f69caa6b000)
+    \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f69ca6a1000)
+    \tlibpcre.so.3 => /lib/x86_64-linux-gnu/libpcre.so.3 (0x00007f69ca431000)
+    \tlibdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007f69ca22d000)
+    \t/lib64/ld-linux-x86-64.so.2 (0x00007f69cac8d000)
+    \tlibpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f69ca010000)
+    ";
+        assert_eq!(
+            parse_ldd_output(ubuntu_ls_output)
+                .iter()
+                .map(|p| p.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            &[
+                "/lib/x86_64-linux-gnu/libselinux.so.1",
+                "/lib/x86_64-linux-gnu/libc.so.6",
+                "/lib/x86_64-linux-gnu/libpcre.so.3",
+                "/lib/x86_64-linux-gnu/libdl.so.2",
+                "/lib64/ld-linux-x86-64.so.2",
+                "/lib/x86_64-linux-gnu/libpthread.so.0",
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn test_ldd_parse_static() {
+        let static_outputs = &[
+            "\tstatically linked",    // glibc ldd output
+            "\tldd (0x7f79ef662000)", // musl ldd output
+        ];
+        for static_output in static_outputs {
+            assert_eq!(parse_ldd_output(static_output).len(), 0);
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn test_ldd_parse_v2_30() {
+        let archlinux_ls_output = "\tlinux-vdso.so.1 (0x00007ffddc1f6000)
+    \tlibcap.so.2 => /usr/lib/libcap.so.2 (0x00007f4980989000)
+    \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f69ca6a1000)
+    \tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f49807c2000)
+    \t/lib64/ld-linux-x86-64.so.2 => /usr/lib64/ld-linux-x86-64.so.2 (0x00007f49809e9000)
+    ";
+        assert_eq!(
+            parse_ldd_output(archlinux_ls_output)
+                .iter()
+                .map(|p| p.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            &[
+                "/usr/lib/libcap.so.2",
+                "/lib/x86_64-linux-gnu/libc.so.6",
+                "/usr/lib/libc.so.6",
+                "/lib64/ld-linux-x86-64.so.2",
+                "/usr/lib64/ld-linux-x86-64.so.2",
+            ]
+        );
+    }
 }

@@ -768,7 +768,7 @@ mod test {
                 },
                 #[cfg(any_dist)]
                 url: HTTPUrl::from_str("http://sccache.my-company.com").ok(),
-                #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
+                #[cfg(not(any_dist))]
                 url: Some("http://sccache.my-company.com".into()),
                 toolchains: vec![],
                 toolchain_cache_size: 10_000,
@@ -1146,7 +1146,7 @@ mod test {
                     toolchain_cache_size: 5368709120,
                     #[cfg(any_dist)]
                     url: Some(HTTPUrl::from_str("http://1.2.3.4:10600")?),
-                    #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
+                    #[cfg(not(any_dist))]
                     url: Some("http://1.2.3.4:10600".into()),
                     ..Default::default()
                 },
@@ -1208,7 +1208,7 @@ mod test {
                     },
                     #[cfg(any_dist)]
                     url: Some(HTTPUrl::from_str("http://1.2.3.4:10600")?),
-                    #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
+                    #[cfg(not(any_dist))]
                     url: Some("http://1.2.3.4:10600".into()),
                     ..Default::default()
                 },
@@ -1243,7 +1243,7 @@ mod test {
                 cache_dir: "/env-dist-cache".into(),
                 #[cfg(any_dist)]
                 url: Some(HTTPUrl::from_str("http://scheduler.url")?),
-                #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
+                #[cfg(not(any_dist))]
                 url: Some("http://scheduler.url".into()),
                 net: dist::Networking {
                     connect_timeout: 100,
@@ -1344,7 +1344,7 @@ mod test {
             dist: dist::Config {
                 #[cfg(any_dist)]
                 url: Some(HTTPUrl::from_str("http://scheduler.url")?),
-                #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
+                #[cfg(not(any_dist))]
                 url: Some("http://scheduler.url".into()),
                 net: dist::Networking {
                     connect_timeout: 100,

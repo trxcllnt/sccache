@@ -15,6 +15,7 @@
 #[cfg(feature = "dist-client")]
 use {
     crate::{
+        compiler::CAN_DIST_DYLIBS,
         dist::JobInput,
         lru_disk_cache::{LruCache, Meter},
         util::path_to_str,
@@ -38,8 +39,7 @@ use crate::{
         args::*,
         c::{ArtifactDescriptor, compilation_outputs_as_iter},
     },
-    counted_array,
-    dist::{self, pkg},
+    counted_array, dist,
     errors::*,
     mock_command::{CommandCreatorSync, ProcessOutput, RunCommand},
     util::{
@@ -70,205 +70,11 @@ use std::{
 
 pub(crate) const NO_CRATE_TYPE_PASSED: &str = "No crate-type passed";
 
-#[cfg(feature = "dist-client")]
-const RLIB_PREFIX: &str = "lib";
-#[cfg(feature = "dist-client")]
-const RLIB_EXTENSION: &str = "rlib";
-
-#[cfg(feature = "dist-client")]
-const RMETA_EXTENSION: &str = "rmeta";
-
 /// Directory in the sysroot containing binary to which rustc is linked.
 const BINS_DIR: &str = "bin";
 
 /// Directory in the sysroot containing shared libraries to which rustc is linked.
 const LIBS_DIR: &str = "lib";
-
-/// Entries in `rustlib` that rustc never loads while compiling:
-/// src -> the standard library sources
-/// etc -> the gdb/lldb pretty-printers.
-#[cfg(all(
-    feature = "dist-client",
-    not(target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-const RUSTLIB_UNUSED_ENTRIES: &[&str] = &["src", "etc"];
-
-/// rustc's `rustlib` directory, from the `--print=target-libdir` output, which
-/// points at `$libdir/rustlib/$target/lib`.
-///
-/// `$libdir` is chosen when rustc is built, so it cannot be assumed to be
-/// [`LIBS_DIR`] for a rustc installed into a shared prefix such as `/usr`.
-#[cfg(all(
-    feature = "dist-client",
-    not(target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn rustlib_dir(target_libdir: &Path) -> Option<&Path> {
-    target_libdir.ancestors().nth(2)
-}
-
-/// The entries under `rustlib` that need to end up in a toolchain package.
-#[cfg(all(
-    feature = "dist-client",
-    not(target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn needed_rustlib_entries(rustlib_path: &Path) -> Result<Vec<PathBuf>> {
-    let mut entries = vec![];
-    for entry in fs::read_dir(rustlib_path)
-        .with_context(|| format!("Failed to list rustlib dir `{}`", rustlib_path.display()))?
-    {
-        let entry = entry?;
-        if RUSTLIB_UNUSED_ENTRIES
-            .iter()
-            .any(|unused| entry.file_name() == **unused)
-        {
-            continue;
-        }
-        entries.push(entry.path());
-    }
-    entries.sort();
-    Ok(entries)
-}
-
-#[test]
-#[cfg(feature = "dist-client")]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn test_rustlib_dir() {
-    // A self-contained toolchain, as unpacked by rustup.
-    assert_eq!(
-        rustlib_dir(Path::new(
-            "/Users/user/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/lib"
-        )),
-        Some(Path::new(
-            "/Users/user/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib"
-        ))
-    );
-    // A rustc installed into a shared prefix.
-    assert_eq!(
-        rustlib_dir(Path::new("/usr/lib64/rustlib/x86_64-unknown-linux-gnu/lib")),
-        Some(Path::new("/usr/lib64/rustlib"))
-    );
-    assert_eq!(rustlib_dir(Path::new("lib")), None);
-}
-
-#[test]
-#[cfg(feature = "dist-client")]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn test_needed_rustlib_entries() {
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_test")
-        .tempdir()
-        .unwrap();
-    let rustlib = tempdir.path().join("rustlib");
-    for dir in [
-        "aarch64-unknown-linux-gnu",
-        "wasm32-unknown-unknown",
-        "src",
-        "etc",
-    ] {
-        fs::create_dir_all(rustlib.join(dir)).unwrap();
-    }
-    fs::write(rustlib.join("components"), "rustc\n").unwrap();
-
-    // Every installed target is kept, whichever they are; `src` and `etc` go.
-    assert_eq!(
-        needed_rustlib_entries(&rustlib).unwrap(),
-        vec![
-            rustlib.join("aarch64-unknown-linux-gnu"),
-            rustlib.join("components"),
-            rustlib.join("wasm32-unknown-unknown"),
-        ]
-    );
-}
-
-#[test]
-#[cfg(feature = "dist-client")]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn test_toolchain_package_through_symlinked_libdir() {
-    use crate::{dist::pkg::ToolchainPackager, test::utils::*};
-    use std::io::Read;
-
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_test")
-        .tempdir()
-        .unwrap();
-    // `tarify_path` resolves every symlink in the path, so the expectations
-    // below have to be built from a path that has none of its own.
-    let root = dunce::canonicalize(tempdir.path()).unwrap();
-    let sysroot = root.join("sysroot");
-
-    // A real ELF, so that `add_executable_and_deps` can run ldd against it.
-    // Looked up on PATH rather than hardcoded as /bin/true, since not every
-    // system (e.g. NixOS) has it there.
-    fs::create_dir_all(sysroot.join("bin")).unwrap();
-    let true_bin = which::which("true").expect("`true` not found on PATH");
-    fs::copy(true_bin, sysroot.join("bin/rustc")).unwrap();
-
-    let rustlib = sysroot.join("lib/rustlib");
-    fs::create_dir_all(rustlib.join("fake-target/lib")).unwrap();
-    fs::create_dir_all(rustlib.join("src")).unwrap();
-    fs::write(rustlib.join("fake-target/lib/libstd.so"), []).unwrap();
-    fs::write(rustlib.join("src/lib.rs"), []).unwrap();
-    fs::write(rustlib.join("components"), "rustc\n").unwrap();
-    // The case this guards: rustc reports a libdir reached through a symlink.
-    std::os::unix::fs::symlink("lib", sysroot.join("lib64")).unwrap();
-
-    let pkg = tempdir.path().join("toolchain.tar.gz");
-    Box::new(RustToolchainPackager {
-        env_vars: vec![],
-        sysroot: sysroot.clone(),
-        target_libdir: sysroot.join("lib64/rustlib/fake-target/lib"),
-    })
-    .package(&mut dist::PathTransformer::new())
-    .wait()
-    .unwrap()
-    .write_tar_gz(&mut fs::File::create(&pkg).unwrap())
-    .unwrap();
-
-    let mut buf = vec![];
-    flate2::read::GzDecoder::new(fs::File::open(&pkg).unwrap())
-        .read_to_end(&mut buf)
-        .unwrap();
-    let mut archive = tar::Archive::new(buf.as_slice());
-    let entries: Vec<(PathBuf, Option<PathBuf>)> = archive
-        .entries()
-        .unwrap()
-        .map(|e| {
-            let e = e.unwrap();
-            (
-                e.path().unwrap().into_owned(),
-                e.link_name().unwrap().map(|l| l.into_owned()),
-            )
-        })
-        .collect();
-
-    let tarified = |p: &Path| p.strip_prefix("/").unwrap().to_path_buf();
-    let has = |p: &Path| entries.iter().any(|(name, _)| *name == tarified(p));
-
-    // Contents land under the resolved libdir, not the `lib64` spelling.
-    assert!(has(&rustlib.join("fake-target/lib/libstd.so")));
-    assert!(has(&rustlib.join("components")));
-    assert!(has(&sysroot.join("bin/rustc")));
-    // ... and `lib64` is recorded as a symlink, so both spellings resolve on
-    // the server.
-    assert!(entries.iter().any(|(name, link)| {
-        *name == tarified(&sysroot.join("lib64")) && link.as_deref() == Some(&sysroot.join("lib"))
-    }));
-
-    // `rustlib/src` is still excluded.
-    assert!(!has(&rustlib.join("src/lib.rs")));
-}
 
 /// A struct on which to hang a `Compiler` impl.
 #[derive(Debug, Clone)]
@@ -2717,803 +2523,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation<T> {
     }
 }
 
-#[cfg(feature = "dist-client")]
-struct RustInputsPackager {
-    env_vars: Vec<(OsString, OsString)>,
-    crate_link_paths: Vec<PathBuf>,
-    crate_types: CrateTypes,
-    inputs: Vec<PathBuf>,
-    output_dirs: Vec<PathBuf>,
-    rlib_dep_reader: Option<Arc<RlibDepReader>>,
-}
-
-#[cfg(feature = "dist-client")]
-fn can_trim_this(input_path: &Path) -> bool {
-    trace!("can_trim_this: input_path={:?}", input_path);
-    // A dependency that also emits a linkable artifact is handed to its
-    // dependents as a whole rlib rather than as metadata, so trimming it to
-    // metadata strands the remote compile.
-    // https://bugzilla.mozilla.org/show_bug.cgi?id=1760743
-    input_path
-        .extension()
-        .map(|e| e == RLIB_EXTENSION)
-        .unwrap_or(false)
-        && !has_link_artifact_sibling(input_path)
-}
-
-/// Whether `rlib` sits beside a staticlib, cdylib or dylib built from the same crate.
-#[cfg(feature = "dist-client")]
-fn has_link_artifact_sibling(rlib: &Path) -> bool {
-    const LINK_EXTENSIONS: &[&str] = &["a", "so", "dylib", "dll", "wasm"];
-    let (Some(dir), Some(stem)) = (rlib.parent(), rlib.file_stem().and_then(|s| s.to_str())) else {
-        return false;
-    };
-    // Only some of the artifacts carry the `lib` prefix the rlib has.
-    let unprefixed = stem.strip_prefix("lib").unwrap_or(stem);
-    LINK_EXTENSIONS.iter().any(|ext| {
-        dir.join(format!("{stem}.{ext}")).exists()
-            || dir.join(format!("{unprefixed}.{ext}")).exists()
-    })
-}
-
-#[test]
-#[cfg(feature = "dist-client")]
-fn test_can_trim_this() {
-    use crate::test::utils::create_file;
-    let tempdir = crate::util::temp_dir().unwrap();
-    let tempdir = tempdir.path();
-
-    // With only one rlib file we should be fine
-    let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
-    assert!(can_trim_this(&rlib_file));
-
-    // Adding an ar from a staticlib (i.e., crate-type = ["staticlib", "rlib"]
-    // we need to refuse to allow trimming
-    let _ar_file = create_file(tempdir, "libtest.a", |_f| Ok(())).unwrap();
-    assert!(!can_trim_this(&rlib_file));
-
-    // Same for a cdylib, whose artifact shares the rlib's stem
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_test")
-        .tempdir()
-        .unwrap();
-    let tempdir = tempdir.path();
-    let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
-    assert!(can_trim_this(&rlib_file));
-    let _so_file = create_file(tempdir, "libtest.so", |_f| Ok(())).unwrap();
-    assert!(!can_trim_this(&rlib_file));
-
-    // A wasm cdylib is the same case, minus the `lib` prefix
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_test")
-        .tempdir()
-        .unwrap();
-    let tempdir = tempdir.path();
-    let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
-    assert!(can_trim_this(&rlib_file));
-    let _wasm_file = create_file(tempdir, "test.wasm", |_f| Ok(())).unwrap();
-    assert!(!can_trim_this(&rlib_file));
-}
-
-/// Extract the crate name and extension from a library file path in a crate
-/// link directory.
-///
-/// Filenames are normally `lib<crate>-<metadata-hash>.<ext>`, but some Rust
-/// library artifacts can have no metadata hash (for example, an observed
-/// `libcrc_fast.rlib`). In that case `rsplitn(2, '-')` yields a single element,
-/// so the whole filename is the libname.
-#[cfg(feature = "dist-client")]
-fn crate_name_and_ext_from_lib_path(path: &Path) -> Option<(&str, &str, bool)> {
-    let ext = path.extension()?.to_str()?;
-    let stem = path.file_stem()?.to_str()?;
-    let mut rev_name_split = stem.rsplitn(2, '-');
-    let suffix_or_name = rev_name_split.next()?;
-    let (libname, hashless) = match rev_name_split.next() {
-        Some(name) => (name, false),
-        None => (suffix_or_name, true),
-    };
-    if libname.starts_with(DLL_PREFIX) && ext == DLL_EXTENSION {
-        Some((&libname[DLL_PREFIX.len()..], ext, hashless))
-    } else if libname.starts_with(RLIB_PREFIX) && (ext == RLIB_EXTENSION || ext == RMETA_EXTENSION)
-    {
-        Some((&libname[RLIB_PREFIX.len()..], ext, hashless))
-    } else {
-        None
-    }
-}
-
-#[test]
-#[cfg(feature = "dist-client")]
-fn test_crate_name_and_ext_from_lib_path() {
-    let dynamic_hashed = format!("{DLL_PREFIX}foo-abc123.{DLL_EXTENSION}");
-    let dynamic_hashless = format!("{DLL_PREFIX}crc_fast.{DLL_EXTENSION}");
-    let cases = [
-        ("libfoo-abc123.rlib", Some(("foo", "rlib", false))),
-        ("libfoo-abc123.rmeta", Some(("foo", "rmeta", false))),
-        ("libcrc_fast.rmeta", Some(("crc_fast", "rmeta", true))),
-        ("libcrc_fast.rlib", Some(("crc_fast", "rlib", true))),
-        (dynamic_hashed.as_str(), Some(("foo", DLL_EXTENSION, false))),
-        (
-            dynamic_hashless.as_str(),
-            Some(("crc_fast", DLL_EXTENSION, true)),
-        ),
-        ("foo.txt", None),
-        (
-            "libxai_file_utils-abc123.rmeta",
-            Some(("xai_file_utils", "rmeta", false)),
-        ),
-    ];
-
-    for (path, expected) in cases {
-        assert_eq!(crate_name_and_ext_from_lib_path(Path::new(path)), expected);
-    }
-}
-
-#[cfg(feature = "dist-client")]
-fn maybe_add_cargo_toml(input_path: &Path, verify: bool) -> Option<PathBuf> {
-    let lib_rs = PathBuf::new().join("src").join("lib.rs");
-    if input_path.ends_with(lib_rs) {
-        let cargo_toml_path = input_path
-            .parent()
-            .expect("No parent")
-            .parent()
-            .expect("No parent")
-            .join("Cargo.toml");
-        // We want to:
-        //  - either make sure the file exists (verify=true)
-        //  - just return the path (verify=false)
-        if cargo_toml_path.is_file() || !verify {
-            Some(cargo_toml_path)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-#[test]
-#[cfg(feature = "dist-client")]
-fn test_maybe_add_cargo_toml() {
-    let (root, result_cargo_toml_path) = if cfg!(target_os = "windows") {
-        (
-            r"C:\mozilla-source\mozilla-unified\third_party\rust",
-            r"C:\mozilla-source\mozilla-unified\third_party\rust\wgpu-core\Cargo.toml",
-        )
-    } else {
-        (
-            "/home/user/mozilla-source/mozilla-unified/third_party/rust",
-            "/home/user/mozilla-source/mozilla-unified/third_party/rust/wgpu-core/Cargo.toml",
-        )
-    };
-
-    let wgpu_core = PathBuf::from(&root)
-        .join("wgpu-core")
-        .join("src")
-        .join("core.rs");
-    let wgpu_lib = PathBuf::from(&root)
-        .join("wgpu-core")
-        .join("src")
-        .join("lib.rs");
-    assert!(maybe_add_cargo_toml(&wgpu_core, false).is_none());
-    assert!(maybe_add_cargo_toml(&wgpu_core, true).is_none());
-    assert!(
-        maybe_add_cargo_toml(&wgpu_lib, false)
-            == Some(PathBuf::from(&root).join("wgpu-core").join("Cargo.toml"))
-    );
-    assert!(
-        maybe_add_cargo_toml(&wgpu_lib, false).unwrap().to_str() == Some(result_cargo_toml_path)
-    );
-    assert!(maybe_add_cargo_toml(&wgpu_lib, true).is_none());
-}
-
-#[cfg(feature = "dist-client")]
-#[async_trait]
-impl pkg::InputsPackager for RustInputsPackager {
-    async fn describe_inputs(
-        self: Box<Self>,
-        path_transformer: &mut dist::PathTransformer,
-    ) -> Result<(dist::ArchiveContents, BTreeMap<String, JobInput>)> {
-        debug!("Packaging inputs for compile");
-
-        let RustInputsPackager {
-            crate_link_paths,
-            crate_types,
-            inputs,
-            output_dirs,
-            rlib_dep_reader,
-            env_vars,
-        } = *self;
-
-        let (contents, inputs, pt) = crate::util::spawn_blocking({
-            let mut pt = path_transformer.clone();
-            move || {
-                let mut package = pkg::ArchiveBuilder::new(&mut pt);
-                for dir in output_dirs {
-                    package.add_dir(&dir)?;
-                }
-
-                // If this is a cargo build, we can assume all immediate `extern crate` dependencies
-                // have been passed on the command line, allowing us to scan them all and find the
-                // complete list of crates we might need.
-                // If it's not a cargo build, we can't to extract the `extern crate` statements and
-                // so have no way to build a list of necessary crates - send all rlibs.
-                let is_cargo = env_vars.iter().any(|(k, _)| k == "CARGO_PKG_NAME");
-                let mut rlib_dep_reader_and_names = if is_cargo {
-                    rlib_dep_reader.map(|r| (r, HashSet::new()))
-                } else {
-                    None
-                };
-
-                for input_path in inputs {
-                    if let Some(ext) = input_path.extension() {
-                        if !super::CAN_DIST_DYLIBS && ext == DLL_EXTENSION {
-                            bail!(
-                                "Cannot distribute dylib input {} on this platform",
-                                input_path.display()
-                            )
-                        } else if (ext == RLIB_EXTENSION || ext == RMETA_EXTENSION)
-                            && let Some((ref rlib_dep_reader, ref mut dep_crate_names)) =
-                                rlib_dep_reader_and_names
-                        {
-                            dep_crate_names.extend(
-                                rlib_dep_reader
-                                    .discover_rlib_deps(&env_vars, &input_path)
-                                    .with_context(|| {
-                                        format!("Failed to read deps of {}", input_path.display())
-                                    })?,
-                            );
-                        }
-                    }
-
-                    if let Some(cargo_toml_path) = maybe_add_cargo_toml(&input_path, true) {
-                        package.add_file(&env_vars, cargo_toml_path)?;
-                    }
-
-                    package.add_file(&env_vars, input_path)?;
-                }
-
-                if log_enabled!(log::Level::Trace)
-                    && let Some((_, ref dep_crate_names)) = rlib_dep_reader_and_names
-                {
-                    trace!("Identified dependency crate names: {dep_crate_names:?}");
-                }
-
-                // Given the link paths, find the things we need to send over the wire to the remote machine. If
-                // we've been able to use a dependency searcher then we can filter down just candidates for that
-                // crate, otherwise we need to send everything.
-                for crate_link_path in crate_link_paths {
-                    let dir_entries = match fs::read_dir(&crate_link_path) {
-                        Ok(iter) => iter,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            return Err(e).context("Failed to read dir entries in crate link path");
-                        }
-                    };
-
-                    for entry in dir_entries {
-                        let entry = match entry {
-                            Ok(entry) => entry,
-                            Err(e) => {
-                                return Err(e)
-                                    .context("Error during iteration over crate link path");
-                            }
-                        };
-                        let path = entry.path();
-
-                        {
-                            // Take a look at the path and see if it's something we care about
-                            let (crate_name, ext, hashless) =
-                                match crate_name_and_ext_from_lib_path(&path) {
-                                    Some(c) => c,
-                                    None => continue,
-                                };
-                            // Without rustc dependency names, a hashless native library such as
-                            // libz.so is indistinguishable from a hashless Rust artifact.
-                            if hashless && rlib_dep_reader_and_names.is_none() {
-                                continue;
-                            }
-                            if let Some((_, ref dep_crate_names)) = rlib_dep_reader_and_names {
-                                // We have a list of crate names we care about, see if this lib is a candidate
-                                if !dep_crate_names.contains(crate_name) {
-                                    continue;
-                                }
-                            }
-                            if !path.is_file() {
-                                continue;
-                            } else if !super::CAN_DIST_DYLIBS && ext == DLL_EXTENSION {
-                                bail!(
-                                    "Cannot distribute dylib input {} on this platform",
-                                    path.display()
-                                )
-                            }
-                        }
-
-                        // This is a lib that may be of interest during compilation
-                        package.add_file(&env_vars, path)?;
-                    }
-
-                    package.add_dir(crate_link_path)?;
-                }
-
-                // If we're just creating an rlib then the only thing inspected inside dependency rlibs is the
-                // metadata, in which case we can create a trimmed rlib (which is actually a .a) with the metadata
-                let can_trim_rlibs = matches!(
-                    crate_types,
-                    CrateTypes {
-                        rlib: true,
-                        staticlib: false,
-                    }
-                );
-
-                // Get the inputs after simplifying and transforming paths
-                let mut contents = package.describe()?;
-
-                let mut inputs = BTreeMap::new();
-
-                contents.files.retain(|_, file_path| {
-                    if can_trim_rlibs && can_trim_this(file_path) {
-                        let Ok(file) = fs::File::open(file_path.as_path()) else {
-                            // This error will surface to the user later
-                            return true;
-                        };
-                        let mut archive = ar::Archive::new(file);
-
-                        while let Some(entry_result) = archive.next_entry() {
-                            let Ok(mut entry) = entry_result else {
-                                // If this errors, send the entire archive
-                                return true;
-                            };
-                            if entry.header().identifier() != b"rust.metadata.bin" {
-                                continue;
-                            }
-                            let mut metadata_ar = vec![];
-                            {
-                                let mut ar_builder = ar::Builder::new(&mut metadata_ar);
-                                let header = entry.header().clone();
-                                if ar_builder.append(&header, &mut entry).is_err() {
-                                    // If this errors, send the entire archive
-                                    return true;
-                                }
-                            }
-                            let mut digest = Digest::new();
-                            digest.update(&metadata_ar);
-                            inputs.insert(digest.finish(), JobInput::Data(metadata_ar.into()));
-                            return false;
-                        }
-                    }
-                    true
-                });
-
-                Ok::<_, anyhow::Error>((contents, inputs, pt))
-            }
-        })
-        .await??;
-
-        *path_transformer = pt;
-
-        Ok::<_, anyhow::Error>((contents, inputs))
-    }
-}
-
-#[cfg(feature = "dist-client")]
-#[allow(unused)]
-struct RustToolchainPackager {
-    env_vars: Vec<(OsString, OsString)>,
-    sysroot: PathBuf,
-    target_libdir: PathBuf,
-}
-
-#[cfg(all(
-    feature = "dist-client",
-    target_os = "macos",
-    not(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    ))
-))]
-#[async_trait]
-#[cfg(all(
-    feature = "dist-client",
-    target_os = "macos",
-    not(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    ))
-))]
-impl pkg::ToolchainPackager for RustToolchainPackager {
-    async fn package(
-        self: Box<Self>,
-        _: &mut dist::PathTransformer,
-    ) -> Result<Arc<dyn pkg::ArchivePackager>> {
-        bail!("Automatic packaging not supported on this platform")
-    }
-}
-
-#[cfg(all(
-    feature = "dist-client",
-    not(target_os = "macos"),
-    any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    )
-))]
-#[async_trait]
-#[cfg(all(
-    feature = "dist-client",
-    not(target_os = "macos"),
-    any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "windows",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "freebsd"
-    )
-))]
-impl pkg::ToolchainPackager for RustToolchainPackager {
-    async fn package(
-        self: Box<Self>,
-        path_transformer: &mut dist::PathTransformer,
-    ) -> Result<Arc<dyn pkg::ArchivePackager>> {
-        debug!(
-            "Packaging Rust compiler for sysroot {:?} and libdir {:?}",
-            self.sysroot.display(),
-            self.target_libdir.display()
-        );
-
-        let bins_path = self.sysroot.join(BINS_DIR);
-        let libs_path = self.sysroot.join(LIBS_DIR);
-        // The server only ever runs rustc, so the rest of `$sysroot/bin` (cargo,
-        // rustdoc, rust-analyzer, ...) is left out.
-        let sysroot_executable = bins_path.join("rustc").with_extension(EXE_EXTENSION);
-        let mut package_builder = pkg::ArchiveBuilder::new(path_transformer);
-
-        package_builder.add_executable_and_deps(&self.env_vars, &sysroot_executable)?;
-
-        // rustlib holds everything rustc loads at runtime: the target libraries,
-        // `rust-lld` and the llvm-tools. Packaging the whole libdir instead would,
-        // for example, drag in all of `/usr/lib` for a rustc installed into /usr.
-        let rustlib_path = rustlib_dir(&self.target_libdir)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| libs_path.join("rustlib"));
-
-        for path in needed_rustlib_entries(&rustlib_path)? {
-            // Ignore anything that is neither a directory nor a file, such as a
-            // dangling symlink, as `add_dir_contents` does.
-            if path.is_dir() {
-                package_builder.add_dir_contents(&self.env_vars, &path)?;
-            } else if path.is_file() {
-                package_builder.add_file(&self.env_vars, path)?;
-            }
-        }
-
-        // package_builder.add_dir_contents(&self.env_vars, &bins_path)?;
-        // package_builder.add_dir_contents(&self.env_vars, &libs_path)?;
-
-        // Return the builder so the archive can be lazily created, depending
-        // on whether or not the scheduler reports it already has the toolchain
-        package_builder.build()
-    }
-}
-
-#[cfg(feature = "dist-client")]
-#[derive(Debug)]
-struct RlibDepsDetail {
-    deps: Vec<String>,
-    mtime: time::SystemTime,
-}
-
-#[cfg(feature = "dist-client")]
-struct DepsSize;
-#[cfg(feature = "dist-client")]
-impl Meter<PathBuf, RlibDepsDetail> for DepsSize {
-    type Measure = usize;
-    fn measure<Q: ?Sized>(&self, _k: &Q, v: &RlibDepsDetail) -> usize
-    where
-        PathBuf: Borrow<Q>,
-    {
-        use std::mem;
-
-        // TODO: unfortunately there is exactly nothing you can do with the k given the
-        // current trait bounds. Just use some kind of sane value;
-        //let k_size = mem::size_of::<PathBuf>() + k.capacity();
-        let k_size = 3 * 8 + 100;
-
-        let crate_names_size: usize = v.deps.iter().map(|s| s.capacity()).sum();
-        let v_size: usize = mem::size_of::<RlibDepsDetail>() + // Systemtime and vec itself
-            v.deps.capacity() * mem::size_of::<String>() + // Each string in the vec
-            crate_names_size; // Contents of all strings
-
-        k_size + v_size
-    }
-}
-
-#[cfg(feature = "dist-client")]
-#[derive(Debug)]
-struct RlibDepReader {
-    cache: Mutex<LruCache<PathBuf, RlibDepsDetail, RandomState, DepsSize>>,
-    executable: PathBuf,
-    ls_arg: String,
-}
-
-#[cfg(feature = "dist-client")]
-impl RlibDepReader {
-    fn new_with_check(executable: PathBuf, env_vars: &[(OsString, OsString)]) -> Result<Self> {
-        let temp_dir = crate::util::temp_dir()
-            .context("Could not create temporary directory for rlib output")?;
-        let temp_rlib = temp_dir.path().join("x.rlib");
-
-        let mut cmd = process::Command::new(&executable);
-        cmd.arg("--crate-type=rlib")
-            .arg("-o")
-            .arg(&temp_rlib)
-            .arg("-")
-            .env_clear()
-            .envs(env_vars.to_vec());
-
-        let process::Output {
-            status,
-            stdout,
-            stderr,
-        } = cmd.output()?;
-
-        if !stdout.is_empty() {
-            bail!(
-                "rustc stdout non-empty when compiling a minimal rlib: {:?}",
-                String::from_utf8_lossy(&stdout)
-            )
-        }
-        if !stderr.is_empty() {
-            bail!(
-                "rustc stderr non-empty when compiling a minimal rlib: {:?}",
-                String::from_utf8_lossy(&stderr)
-            )
-        }
-        if !status.success() {
-            bail!(
-                "Failed to compile a minimal rlib with {}",
-                executable.display()
-            )
-        }
-
-        // The goal of this cache is to avoid repeated lookups when building a single project. Let's budget 3MB.
-        // Allowing for a 100 byte path, 50 dependencies per rlib and 20 characters per crate name, this roughly
-        // approximates to `path_size + path + vec_size + num_deps * (systemtime_size + string_size + crate_name_len)`
-        //                 `   3*8    +  100 +   3*8    +    50    * (      8         +     3*8     +       20      )`
-        //                 `2748` bytes per crate
-        // Allowing for possible overhead of up to double (for unused space in allocated memory), this means we
-        // can cache information from about 570 rlibs - easily enough for a single project.
-        const CACHE_SIZE: u64 = 3 * 1024 * 1024;
-        let cache = LruCache::with_meter(CACHE_SIZE, DepsSize);
-        let rustc_version = Self::get_rustc_version(&executable, env_vars)?;
-
-        let rlib_dep_reader = RlibDepReader {
-            cache: Mutex::new(cache),
-            executable,
-            ls_arg: Self::get_correct_ls_arg(rustc_version),
-        };
-        if let Err(e) = rlib_dep_reader.discover_rlib_deps(env_vars, &temp_rlib) {
-            bail!("Failed to read deps from minimal rlib: {e}")
-        }
-
-        Ok(rlib_dep_reader)
-    }
-
-    fn get_rustc_version(
-        executable: &PathBuf,
-        env_vars: &[(OsString, OsString)],
-    ) -> Result<Version> {
-        let mut cmd = process::Command::new(executable);
-        cmd.arg("--version").env_clear().envs(env_vars.to_vec());
-
-        let process::Output {
-            status,
-            stdout,
-            stderr,
-        } = cmd.output()?;
-
-        if !status.success() {
-            bail!("Failed to get rustc version with {}", executable.display())
-        }
-        if stdout.is_empty() {
-            bail!("rustc stdout empty when parsing version")
-        }
-        if !stderr.is_empty() {
-            bail!(
-                "rustc stderr non-empty when parsing version: {:?}",
-                String::from_utf8_lossy(&stderr)
-            )
-        }
-
-        Self::parse_rustc_version(&stdout)
-    }
-
-    fn parse_rustc_version(stdout: &[u8]) -> Result<Version> {
-        let stdout_string = String::from_utf8_lossy(stdout);
-        let rustc_version: Vec<&str> = stdout_string.split_whitespace().collect();
-        if rustc_version[0] != "rustc" {
-            bail!(
-                "Expected rustc string in rustc version with {:?}",
-                String::from_utf8_lossy(stdout)
-            )
-        }
-
-        Ok(Version::parse(rustc_version[1])?)
-    }
-
-    fn get_correct_ls_arg(version: Version) -> String {
-        if version.major <= 1 && version.minor <= 74 {
-            String::from("ls")
-        } else {
-            String::from("ls=root")
-        }
-    }
-
-    fn discover_rlib_deps(
-        &self,
-        env_vars: &[(OsString, OsString)],
-        rlib: &Path,
-    ) -> Result<Vec<String>> {
-        let rlib_mtime = fs::metadata(rlib)
-            .and_then(|m| m.modified())
-            .context("Unable to get rlib modified time")?;
-
-        {
-            let mut cache = self.cache.lock().unwrap();
-            if let Some(deps_detail) = cache.get(rlib)
-                && rlib_mtime == deps_detail.mtime
-            {
-                return Ok(deps_detail.deps.clone());
-            }
-        }
-
-        trace!("Discovering dependencies of {}", rlib.display());
-
-        let mut cmd = process::Command::new(&self.executable);
-        cmd.args(["-Z", &self.ls_arg])
-            .arg(rlib)
-            .env_clear()
-            .envs(env_vars.to_vec())
-            .env("RUSTC_BOOTSTRAP", "1"); // TODO: this is fairly naughty
-
-        let process::Output {
-            status,
-            stdout,
-            stderr,
-        } = cmd.output()?;
-
-        if !status.success() {
-            bail!(format!("Failed to list deps of {}", rlib.display()))
-        }
-        if !stderr.is_empty() {
-            bail!("rustc -Z ls stderr non-empty: {:?}", bytes_to_str(stderr)?)
-        }
-
-        let stdout = bytes_to_str(stdout).context("Error parsing rustc -Z ls output")?;
-        let deps: Vec<_> = parse_rustc_z_ls(&stdout)
-            .map(|deps| deps.into_iter().map(|dep| dep.to_owned()).collect())?;
-
-        {
-            // This will behave poorly if the rlib is changing under our feet, but in that case rustc
-            // will also do the wrong thing, so the user has bigger issues to deal with.
-            let mut cache = self.cache.lock().unwrap();
-            cache.insert(
-                rlib.to_owned(),
-                RlibDepsDetail {
-                    deps: deps.clone(),
-                    mtime: rlib_mtime,
-                },
-            );
-        }
-        Ok(deps)
-    }
-}
-
-// Parse output like the following:
-//
-// ```
-// =External Dependencies=
-// 1 std-08a5bd1ca58a28ee
-// 2 core-ed31c38c1a60e6f9
-// 3 compiler_builtins-6bd92a903b271497
-// 4 alloc-5184f4fa2c87f835
-// 5 alloc_system-7a70df28ae5ce6c3
-// 6 libc-fb97b8e8c331f065
-// 7 unwind-3fec89e45492b583
-// 8 alloc_jemalloc-3e9fce05c4bf31e5
-// 9 panic_unwind-376f1801255ba526
-// 10 bitflags-f482823cbc05f4d7
-// 11 cfg_if-cf72e166fff77ced
-// ```
-#[cfg(feature = "dist-client")]
-fn parse_rustc_z_ls(stdout: &str) -> Result<Vec<&str>> {
-    let mut lines = stdout.lines();
-    loop {
-        match lines.next() {
-            Some("=External Dependencies=") => break,
-            Some(_s) => {}
-            None => bail!("No output from rustc -Z ls"),
-        }
-    }
-
-    let mut dep_names = vec![];
-
-    for line in &mut lines {
-        if line.is_empty() {
-            break;
-        }
-
-        let mut line_splits = line.splitn(2, ' ');
-        let num: usize = line_splits
-            .next()
-            .expect("Zero strings from line split")
-            .parse()
-            .context("Could not parse number from rustc -Z ls")?;
-        let libstring = line_splits
-            .next()
-            .context("No lib string on line from rustc -Z ls")?;
-        // Ignore metadata after the crate name.
-        let libstring = libstring
-            .split_whitespace()
-            .next()
-            .context("No lib string on line from rustc -Z ls")?;
-        if num != dep_names.len() + 1 {
-            bail!("Unexpected numbering of {libstring} in rustc -Z ls output")
-        }
-        assert!(line_splits.next().is_none());
-
-        let mut libstring_splits = libstring.rsplitn(2, '-');
-        // Most things get printed as ${LIBNAME}-${HASH} but for some things
-        // (native code-only libraries?), ${LIBNAME} is all you get.
-        let libname = {
-            let maybe_hash = libstring_splits
-                .next()
-                .context("Nothing in lib string from `rustc -Z ls`")?;
-            if let Some(name) = libstring_splits.next() {
-                name
-            } else {
-                maybe_hash
-            }
-        };
-        assert!(libstring_splits.next().is_none());
-
-        dep_names.push(libname);
-    }
-
-    for line in lines {
-        if !line.is_empty() {
-            bail!("Trailing non-blank lines in rustc -Z ls output")
-        }
-    }
-
-    Ok(dep_names)
-}
-
 /// Whether `line` is rustc's `--json=artifacts` notification for a `.rmeta`.
 pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
     // Cheap reject before parsing as most stderr lines are diagnostics.
@@ -3529,6 +2538,1161 @@ pub fn is_rmeta_artifact_notification(line: &[u8]) -> bool {
     serde_json::from_slice::<ArtifactNotification<'_>>(line)
         .map(|n| n.artifact.ends_with(".rmeta"))
         .unwrap_or(false)
+}
+
+#[cfg(feature = "dist-client")]
+use dist_rust::*;
+
+#[cfg(feature = "dist-client")]
+mod dist_rust {
+    use super::*;
+
+    pub use crate::dist::pkg;
+
+    const RLIB_PREFIX: &str = "lib";
+    const RLIB_EXTENSION: &str = "rlib";
+    const RMETA_EXTENSION: &str = "rmeta";
+
+    pub(crate) fn can_trim_this(input_path: &Path) -> bool {
+        trace!("can_trim_this: input_path={:?}", input_path);
+        // A dependency that also emits a linkable artifact is handed to its
+        // dependents as a whole rlib rather than as metadata, so trimming it to
+        // metadata strands the remote compile.
+        // https://bugzilla.mozilla.org/show_bug.cgi?id=1760743
+        input_path
+            .extension()
+            .map(|e| e == RLIB_EXTENSION)
+            .unwrap_or(false)
+            && !has_link_artifact_sibling(input_path)
+    }
+
+    /// Whether `rlib` sits beside a staticlib, cdylib or dylib built from the same crate.
+    pub(crate) fn has_link_artifact_sibling(rlib: &Path) -> bool {
+        const LINK_EXTENSIONS: &[&str] = &["a", "so", "dylib", "dll", "wasm"];
+        let (Some(dir), Some(stem)) = (rlib.parent(), rlib.file_stem().and_then(|s| s.to_str()))
+        else {
+            return false;
+        };
+        // Only some of the artifacts carry the `lib` prefix the rlib has.
+        let unprefixed = stem.strip_prefix("lib").unwrap_or(stem);
+        LINK_EXTENSIONS.iter().any(|ext| {
+            dir.join(format!("{stem}.{ext}")).exists()
+                || dir.join(format!("{unprefixed}.{ext}")).exists()
+        })
+    }
+
+    /// Extract the crate name and extension from a library file path in a crate
+    /// link directory.
+    ///
+    /// Filenames are normally `lib<crate>-<metadata-hash>.<ext>`, but some Rust
+    /// library artifacts can have no metadata hash (for example, an observed
+    /// `libcrc_fast.rlib`). In that case `rsplitn(2, '-')` yields a single element,
+    /// so the whole filename is the libname.
+    pub(crate) fn crate_name_and_ext_from_lib_path(path: &Path) -> Option<(&str, &str, bool)> {
+        let ext = path.extension()?.to_str()?;
+        let stem = path.file_stem()?.to_str()?;
+        let mut rev_name_split = stem.rsplitn(2, '-');
+        let suffix_or_name = rev_name_split.next()?;
+        let (libname, hashless) = match rev_name_split.next() {
+            Some(name) => (name, false),
+            None => (suffix_or_name, true),
+        };
+        if libname.starts_with(DLL_PREFIX) && ext == DLL_EXTENSION {
+            Some((&libname[DLL_PREFIX.len()..], ext, hashless))
+        } else if libname.starts_with(RLIB_PREFIX)
+            && (ext == RLIB_EXTENSION || ext == RMETA_EXTENSION)
+        {
+            Some((&libname[RLIB_PREFIX.len()..], ext, hashless))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn maybe_add_cargo_toml(input_path: &Path, verify: bool) -> Option<PathBuf> {
+        let lib_rs = PathBuf::new().join("src").join("lib.rs");
+        if input_path.ends_with(lib_rs) {
+            let cargo_toml_path = input_path
+                .parent()
+                .expect("No parent")
+                .parent()
+                .expect("No parent")
+                .join("Cargo.toml");
+            // We want to:
+            //  - either make sure the file exists (verify=true)
+            //  - just return the path (verify=false)
+            if cargo_toml_path.is_file() || !verify {
+                Some(cargo_toml_path)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    // Parse output like the following:
+    //
+    // ```
+    // =External Dependencies=
+    // 1 std-08a5bd1ca58a28ee
+    // 2 core-ed31c38c1a60e6f9
+    // 3 compiler_builtins-6bd92a903b271497
+    // 4 alloc-5184f4fa2c87f835
+    // 5 alloc_system-7a70df28ae5ce6c3
+    // 6 libc-fb97b8e8c331f065
+    // 7 unwind-3fec89e45492b583
+    // 8 alloc_jemalloc-3e9fce05c4bf31e5
+    // 9 panic_unwind-376f1801255ba526
+    // 10 bitflags-f482823cbc05f4d7
+    // 11 cfg_if-cf72e166fff77ced
+    // ```
+    pub(crate) fn parse_rustc_z_ls(stdout: &str) -> Result<Vec<&str>> {
+        let mut lines = stdout.lines();
+        loop {
+            match lines.next() {
+                Some("=External Dependencies=") => break,
+                Some(_s) => {}
+                None => bail!("No output from rustc -Z ls"),
+            }
+        }
+
+        let mut dep_names = vec![];
+
+        for line in &mut lines {
+            if line.is_empty() {
+                break;
+            }
+
+            let mut line_splits = line.splitn(2, ' ');
+            let num: usize = line_splits
+                .next()
+                .expect("Zero strings from line split")
+                .parse()
+                .context("Could not parse number from rustc -Z ls")?;
+            let libstring = line_splits
+                .next()
+                .context("No lib string on line from rustc -Z ls")?;
+            // Ignore metadata after the crate name.
+            let libstring = libstring
+                .split_whitespace()
+                .next()
+                .context("No lib string on line from rustc -Z ls")?;
+            if num != dep_names.len() + 1 {
+                bail!("Unexpected numbering of {libstring} in rustc -Z ls output")
+            }
+            assert!(line_splits.next().is_none());
+
+            let mut libstring_splits = libstring.rsplitn(2, '-');
+            // Most things get printed as ${LIBNAME}-${HASH} but for some things
+            // (native code-only libraries?), ${LIBNAME} is all you get.
+            let libname = {
+                let maybe_hash = libstring_splits
+                    .next()
+                    .context("Nothing in lib string from `rustc -Z ls`")?;
+                if let Some(name) = libstring_splits.next() {
+                    name
+                } else {
+                    maybe_hash
+                }
+            };
+            assert!(libstring_splits.next().is_none());
+
+            dep_names.push(libname);
+        }
+
+        for line in lines {
+            if !line.is_empty() {
+                bail!("Trailing non-blank lines in rustc -Z ls output")
+            }
+        }
+
+        Ok(dep_names)
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct RlibDepsDetail {
+        deps: Vec<String>,
+        mtime: time::SystemTime,
+    }
+
+    pub(crate) struct DepsSize;
+
+    impl Meter<PathBuf, RlibDepsDetail> for DepsSize {
+        type Measure = usize;
+        fn measure<Q: ?Sized>(&self, _k: &Q, v: &RlibDepsDetail) -> usize
+        where
+            PathBuf: Borrow<Q>,
+        {
+            use std::mem;
+
+            // TODO: unfortunately there is exactly nothing you can do with the k given the
+            // current trait bounds. Just use some kind of sane value;
+            //let k_size = mem::size_of::<PathBuf>() + k.capacity();
+            let k_size = 3 * 8 + 100;
+
+            let crate_names_size: usize = v.deps.iter().map(|s| s.capacity()).sum();
+            let v_size: usize = mem::size_of::<RlibDepsDetail>() + // Systemtime and vec itself
+            v.deps.capacity() * mem::size_of::<String>() + // Each string in the vec
+            crate_names_size; // Contents of all strings
+
+            k_size + v_size
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct RlibDepReader {
+        cache: Mutex<LruCache<PathBuf, RlibDepsDetail, RandomState, DepsSize>>,
+        executable: PathBuf,
+        ls_arg: String,
+    }
+
+    impl RlibDepReader {
+        pub fn new_with_check(
+            executable: PathBuf,
+            env_vars: &[(OsString, OsString)],
+        ) -> Result<Self> {
+            let temp_dir = crate::util::temp_dir()
+                .context("Could not create temporary directory for rlib output")?;
+            let temp_rlib = temp_dir.path().join("x.rlib");
+
+            let mut cmd = process::Command::new(&executable);
+            cmd.arg("--crate-type=rlib")
+                .arg("-o")
+                .arg(&temp_rlib)
+                .arg("-")
+                .env_clear()
+                .envs(env_vars.to_vec());
+
+            let process::Output {
+                status,
+                stdout,
+                stderr,
+            } = cmd.output()?;
+
+            if !stdout.is_empty() {
+                bail!(
+                    "rustc stdout non-empty when compiling a minimal rlib: {:?}",
+                    String::from_utf8_lossy(&stdout)
+                )
+            }
+            if !stderr.is_empty() {
+                bail!(
+                    "rustc stderr non-empty when compiling a minimal rlib: {:?}",
+                    String::from_utf8_lossy(&stderr)
+                )
+            }
+            if !status.success() {
+                bail!(
+                    "Failed to compile a minimal rlib with {}",
+                    executable.display()
+                )
+            }
+
+            // The goal of this cache is to avoid repeated lookups when building a single project. Let's budget 3MB.
+            // Allowing for a 100 byte path, 50 dependencies per rlib and 20 characters per crate name, this roughly
+            // approximates to `path_size + path + vec_size + num_deps * (systemtime_size + string_size + crate_name_len)`
+            //                 `   3*8    +  100 +   3*8    +    50    * (      8         +     3*8     +       20      )`
+            //                 `2748` bytes per crate
+            // Allowing for possible overhead of up to double (for unused space in allocated memory), this means we
+            // can cache information from about 570 rlibs - easily enough for a single project.
+            const CACHE_SIZE: u64 = 3 * 1024 * 1024;
+            let cache = LruCache::with_meter(CACHE_SIZE, DepsSize);
+            let rustc_version = Self::get_rustc_version(&executable, env_vars)?;
+
+            let rlib_dep_reader = RlibDepReader {
+                cache: Mutex::new(cache),
+                executable,
+                ls_arg: Self::get_correct_ls_arg(rustc_version),
+            };
+            if let Err(e) = rlib_dep_reader.discover_rlib_deps(env_vars, &temp_rlib) {
+                bail!("Failed to read deps from minimal rlib: {e}")
+            }
+
+            Ok(rlib_dep_reader)
+        }
+
+        fn get_rustc_version(
+            executable: &PathBuf,
+            env_vars: &[(OsString, OsString)],
+        ) -> Result<Version> {
+            let mut cmd = process::Command::new(executable);
+            cmd.arg("--version").env_clear().envs(env_vars.to_vec());
+
+            let process::Output {
+                status,
+                stdout,
+                stderr,
+            } = cmd.output()?;
+
+            if !status.success() {
+                bail!("Failed to get rustc version with {}", executable.display())
+            }
+            if stdout.is_empty() {
+                bail!("rustc stdout empty when parsing version")
+            }
+            if !stderr.is_empty() {
+                bail!(
+                    "rustc stderr non-empty when parsing version: {:?}",
+                    String::from_utf8_lossy(&stderr)
+                )
+            }
+
+            Self::parse_rustc_version(&stdout)
+        }
+
+        fn parse_rustc_version(stdout: &[u8]) -> Result<Version> {
+            let stdout_string = String::from_utf8_lossy(stdout);
+            let rustc_version: Vec<&str> = stdout_string.split_whitespace().collect();
+            if rustc_version[0] != "rustc" {
+                bail!(
+                    "Expected rustc string in rustc version with {:?}",
+                    String::from_utf8_lossy(stdout)
+                )
+            }
+
+            Ok(Version::parse(rustc_version[1])?)
+        }
+
+        fn get_correct_ls_arg(version: Version) -> String {
+            if version.major <= 1 && version.minor <= 74 {
+                String::from("ls")
+            } else {
+                String::from("ls=root")
+            }
+        }
+
+        fn discover_rlib_deps(
+            &self,
+            env_vars: &[(OsString, OsString)],
+            rlib: &Path,
+        ) -> Result<Vec<String>> {
+            let rlib_mtime = fs::metadata(rlib)
+                .and_then(|m| m.modified())
+                .context("Unable to get rlib modified time")?;
+
+            {
+                let mut cache = self.cache.lock().unwrap();
+                if let Some(deps_detail) = cache.get(rlib)
+                    && rlib_mtime == deps_detail.mtime
+                {
+                    return Ok(deps_detail.deps.clone());
+                }
+            }
+
+            trace!("Discovering dependencies of {}", rlib.display());
+
+            let mut cmd = process::Command::new(&self.executable);
+            cmd.args(["-Z", &self.ls_arg])
+                .arg(rlib)
+                .env_clear()
+                .envs(env_vars.to_vec())
+                .env("RUSTC_BOOTSTRAP", "1"); // TODO: this is fairly naughty
+
+            let process::Output {
+                status,
+                stdout,
+                stderr,
+            } = cmd.output()?;
+
+            if !status.success() {
+                bail!(format!("Failed to list deps of {}", rlib.display()))
+            }
+            if !stderr.is_empty() {
+                bail!("rustc -Z ls stderr non-empty: {:?}", bytes_to_str(stderr)?)
+            }
+
+            let stdout = bytes_to_str(stdout).context("Error parsing rustc -Z ls output")?;
+            let deps: Vec<_> = parse_rustc_z_ls(&stdout)
+                .map(|deps| deps.into_iter().map(|dep| dep.to_owned()).collect())?;
+
+            {
+                // This will behave poorly if the rlib is changing under our feet, but in that case rustc
+                // will also do the wrong thing, so the user has bigger issues to deal with.
+                let mut cache = self.cache.lock().unwrap();
+                cache.insert(
+                    rlib.to_owned(),
+                    RlibDepsDetail {
+                        deps: deps.clone(),
+                        mtime: rlib_mtime,
+                    },
+                );
+            }
+            Ok(deps)
+        }
+    }
+
+    pub(crate) struct RustInputsPackager {
+        pub(crate) env_vars: Vec<(OsString, OsString)>,
+        pub(crate) crate_link_paths: Vec<PathBuf>,
+        pub(crate) crate_types: CrateTypes,
+        pub(crate) inputs: Vec<PathBuf>,
+        pub(crate) output_dirs: Vec<PathBuf>,
+        pub(crate) rlib_dep_reader: Option<Arc<RlibDepReader>>,
+    }
+
+    #[async_trait]
+    impl pkg::InputsPackager for RustInputsPackager {
+        async fn describe_inputs(
+            self: Box<Self>,
+            path_transformer: &mut dist::PathTransformer,
+        ) -> Result<(dist::ArchiveContents, BTreeMap<String, JobInput>)> {
+            debug!("Packaging inputs for compile");
+
+            let RustInputsPackager {
+                crate_link_paths,
+                crate_types,
+                inputs,
+                output_dirs,
+                rlib_dep_reader,
+                env_vars,
+            } = *self;
+
+            let (contents, inputs, pt) = crate::util::spawn_blocking({
+                let mut pt = path_transformer.clone();
+                move || {
+                    let mut package = pkg::ArchiveBuilder::new(&mut pt);
+                    for dir in output_dirs {
+                        package.add_dir(&dir)?;
+                    }
+
+                    // If this is a cargo build, we can assume all immediate `extern crate` dependencies
+                    // have been passed on the command line, allowing us to scan them all and find the
+                    // complete list of crates we might need.
+                    // If it's not a cargo build, we can't to extract the `extern crate` statements and
+                    // so have no way to build a list of necessary crates - send all rlibs.
+                    let is_cargo = env_vars.iter().any(|(k, _)| k == "CARGO_PKG_NAME");
+                    let mut rlib_dep_reader_and_names = if is_cargo {
+                        rlib_dep_reader.map(|r| (r, HashSet::new()))
+                    } else {
+                        None
+                    };
+
+                    for input_path in inputs {
+                        if let Some(ext) = input_path.extension() {
+                            if !CAN_DIST_DYLIBS && ext == DLL_EXTENSION {
+                                bail!(
+                                    "Cannot distribute dylib input {} on this platform",
+                                    input_path.display()
+                                )
+                            } else if (ext == RLIB_EXTENSION || ext == RMETA_EXTENSION)
+                                && let Some((ref rlib_dep_reader, ref mut dep_crate_names)) =
+                                    rlib_dep_reader_and_names
+                            {
+                                dep_crate_names.extend(
+                                    rlib_dep_reader
+                                        .discover_rlib_deps(&env_vars, &input_path)
+                                        .with_context(|| {
+                                            format!(
+                                                "Failed to read deps of {}",
+                                                input_path.display()
+                                            )
+                                        })?,
+                                );
+                            }
+                        }
+
+                        if let Some(cargo_toml_path) = maybe_add_cargo_toml(&input_path, true) {
+                            package.add_file(&env_vars, cargo_toml_path)?;
+                        }
+
+                        package.add_file(&env_vars, input_path)?;
+                    }
+
+                    if log_enabled!(log::Level::Trace)
+                        && let Some((_, ref dep_crate_names)) = rlib_dep_reader_and_names
+                    {
+                        trace!("Identified dependency crate names: {dep_crate_names:?}");
+                    }
+
+                    // Given the link paths, find the things we need to send over the wire to the remote machine. If
+                    // we've been able to use a dependency searcher then we can filter down just candidates for that
+                    // crate, otherwise we need to send everything.
+                    for crate_link_path in crate_link_paths {
+                        let dir_entries = match fs::read_dir(&crate_link_path) {
+                            Ok(iter) => iter,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(e) => {
+                                return Err(e)
+                                    .context("Failed to read dir entries in crate link path");
+                            }
+                        };
+
+                        for entry in dir_entries {
+                            let entry = match entry {
+                                Ok(entry) => entry,
+                                Err(e) => {
+                                    return Err(e)
+                                        .context("Error during iteration over crate link path");
+                                }
+                            };
+                            let path = entry.path();
+
+                            {
+                                // Take a look at the path and see if it's something we care about
+                                let (crate_name, ext, hashless) =
+                                    match crate_name_and_ext_from_lib_path(&path) {
+                                        Some(c) => c,
+                                        None => continue,
+                                    };
+                                // Without rustc dependency names, a hashless native library such as
+                                // libz.so is indistinguishable from a hashless Rust artifact.
+                                if hashless && rlib_dep_reader_and_names.is_none() {
+                                    continue;
+                                }
+                                if let Some((_, ref dep_crate_names)) = rlib_dep_reader_and_names {
+                                    // We have a list of crate names we care about, see if this lib is a candidate
+                                    if !dep_crate_names.contains(crate_name) {
+                                        continue;
+                                    }
+                                }
+                                if !path.is_file() {
+                                    continue;
+                                } else if !CAN_DIST_DYLIBS && ext == DLL_EXTENSION {
+                                    bail!(
+                                        "Cannot distribute dylib input {} on this platform",
+                                        path.display()
+                                    )
+                                }
+                            }
+
+                            // This is a lib that may be of interest during compilation
+                            package.add_file(&env_vars, path)?;
+                        }
+
+                        package.add_dir(crate_link_path)?;
+                    }
+
+                    // If we're just creating an rlib then the only thing inspected inside dependency rlibs is the
+                    // metadata, in which case we can create a trimmed rlib (which is actually a .a) with the metadata
+                    let can_trim_rlibs = matches!(
+                        crate_types,
+                        CrateTypes {
+                            rlib: true,
+                            staticlib: false,
+                        }
+                    );
+
+                    // Get the inputs after simplifying and transforming paths
+                    let mut contents = package.describe()?;
+
+                    let mut inputs = BTreeMap::new();
+
+                    contents.files.retain(|_, file_path| {
+                        if can_trim_rlibs && can_trim_this(file_path) {
+                            let Ok(file) = fs::File::open(file_path.as_path()) else {
+                                // This error will surface to the user later
+                                return true;
+                            };
+                            let mut archive = ar::Archive::new(file);
+
+                            while let Some(entry_result) = archive.next_entry() {
+                                let Ok(mut entry) = entry_result else {
+                                    // If this errors, send the entire archive
+                                    return true;
+                                };
+                                if entry.header().identifier() != b"rust.metadata.bin" {
+                                    continue;
+                                }
+                                let mut metadata_ar = vec![];
+                                {
+                                    let mut ar_builder = ar::Builder::new(&mut metadata_ar);
+                                    let header = entry.header().clone();
+                                    if ar_builder.append(&header, &mut entry).is_err() {
+                                        // If this errors, send the entire archive
+                                        return true;
+                                    }
+                                }
+                                let mut digest = Digest::new();
+                                digest.update(&metadata_ar);
+                                inputs.insert(digest.finish(), JobInput::Data(metadata_ar.into()));
+                                return false;
+                            }
+                        }
+                        true
+                    });
+
+                    Ok::<_, anyhow::Error>((contents, inputs, pt))
+                }
+            })
+            .await??;
+
+            *path_transformer = pt;
+
+            Ok::<_, anyhow::Error>((contents, inputs))
+        }
+    }
+
+    pub(crate) struct RustToolchainPackager {
+        pub(crate) env_vars: Vec<(OsString, OsString)>,
+        pub(crate) sysroot: PathBuf,
+        pub(crate) target_libdir: PathBuf,
+    }
+
+    #[cfg(dist_client_toolchains)]
+    mod toolchain {
+        use super::*;
+
+        /// Entries in `rustlib` that rustc never loads while compiling:
+        /// src -> the standard library sources
+        /// etc -> the gdb/lldb pretty-printers.
+        const RUSTLIB_UNUSED_ENTRIES: &[&str] = &["src", "etc"];
+
+        /// rustc's `rustlib` directory, from the `--print=target-libdir` output, which
+        /// points at `$libdir/rustlib/$target/lib`.
+        ///
+        /// `$libdir` is chosen when rustc is built, so it cannot be assumed to be
+        /// [`LIBS_DIR`] for a rustc installed into a shared prefix such as `/usr`.
+        pub(crate) fn rustlib_dir(target_libdir: &Path) -> Option<&Path> {
+            target_libdir.ancestors().nth(2)
+        }
+
+        /// The entries under `rustlib` that need to end up in a toolchain package.
+        pub(crate) fn needed_rustlib_entries(rustlib_path: &Path) -> Result<Vec<PathBuf>> {
+            let mut entries = vec![];
+            for entry in fs::read_dir(rustlib_path).with_context(|| {
+                format!("Failed to list rustlib dir `{}`", rustlib_path.display())
+            })? {
+                let entry = entry?;
+                if RUSTLIB_UNUSED_ENTRIES
+                    .iter()
+                    .any(|unused| entry.file_name() == **unused)
+                {
+                    continue;
+                }
+                entries.push(entry.path());
+            }
+            entries.sort();
+            Ok(entries)
+        }
+
+        #[async_trait]
+        impl pkg::ToolchainPackager for RustToolchainPackager {
+            async fn package(
+                self: Box<Self>,
+                path_transformer: &mut dist::PathTransformer,
+            ) -> Result<Arc<dyn pkg::ArchivePackager>> {
+                debug!(
+                    "Packaging Rust compiler for sysroot {:?} and libdir {:?}",
+                    self.sysroot.display(),
+                    self.target_libdir.display()
+                );
+
+                let bins_path = self.sysroot.join(BINS_DIR);
+                let libs_path = self.sysroot.join(LIBS_DIR);
+                // The server only ever runs rustc, so the rest of `$sysroot/bin` (cargo,
+                // rustdoc, rust-analyzer, ...) is left out.
+                let sysroot_executable = bins_path.join("rustc").with_extension(EXE_EXTENSION);
+                let mut package_builder = pkg::ArchiveBuilder::new(path_transformer);
+
+                package_builder.add_executable_and_deps(&self.env_vars, &sysroot_executable)?;
+
+                // rustlib holds everything rustc loads at runtime: the target libraries,
+                // `rust-lld` and the llvm-tools. Packaging the whole libdir instead would,
+                // for example, drag in all of `/usr/lib` for a rustc installed into /usr.
+                let rustlib_path = rustlib_dir(&self.target_libdir)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| libs_path.join("rustlib"));
+
+                for path in needed_rustlib_entries(&rustlib_path)? {
+                    // Ignore anything that is neither a directory nor a file, such as a
+                    // dangling symlink, as `add_dir_contents` does.
+                    if path.is_dir() {
+                        package_builder.add_dir_contents(&self.env_vars, &path)?;
+                    } else if path.is_file() {
+                        package_builder.add_file(&self.env_vars, path)?;
+                    }
+                }
+
+                // package_builder.add_dir_contents(&self.env_vars, &bins_path)?;
+                // package_builder.add_dir_contents(&self.env_vars, &libs_path)?;
+
+                // Return the builder so the archive can be lazily created, depending
+                // on whether or not the scheduler reports it already has the toolchain
+                package_builder.build()
+            }
+        }
+
+        #[cfg(test)]
+        mod test {
+            use super::*;
+
+            use crate::test::utils::*;
+
+            #[test]
+            #[cfg(target_os = "linux")]
+            fn test_rustlib_dir() {
+                // A self-contained toolchain, as unpacked by rustup.
+                assert_eq!(
+                    rustlib_dir(Path::new(
+                        "/Users/user/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/lib"
+                    )),
+                    Some(Path::new(
+                        "/Users/user/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib"
+                    ))
+                );
+                // A rustc installed into a shared prefix.
+                assert_eq!(
+                    rustlib_dir(Path::new("/usr/lib64/rustlib/x86_64-unknown-linux-gnu/lib")),
+                    Some(Path::new("/usr/lib64/rustlib"))
+                );
+                assert_eq!(rustlib_dir(Path::new("lib")), None);
+            }
+
+            #[test]
+            #[cfg(target_os = "linux")]
+            fn test_needed_rustlib_entries() {
+                let tempdir = tempfile::Builder::new()
+                    .prefix("sccache_test")
+                    .tempdir()
+                    .unwrap();
+                let rustlib = tempdir.path().join("rustlib");
+                for dir in [
+                    "aarch64-unknown-linux-gnu",
+                    "wasm32-unknown-unknown",
+                    "src",
+                    "etc",
+                ] {
+                    fs::create_dir_all(rustlib.join(dir)).unwrap();
+                }
+                fs::write(rustlib.join("components"), "rustc\n").unwrap();
+
+                // Every installed target is kept, whichever they are; `src` and `etc` go.
+                assert_eq!(
+                    needed_rustlib_entries(&rustlib).unwrap(),
+                    vec![
+                        rustlib.join("aarch64-unknown-linux-gnu"),
+                        rustlib.join("components"),
+                        rustlib.join("wasm32-unknown-unknown"),
+                    ]
+                );
+            }
+
+            #[test]
+            #[cfg(target_os = "linux")]
+            fn test_toolchain_package_through_symlinked_libdir() {
+                use crate::dist::pkg::ToolchainPackager;
+                use std::io::Read;
+
+                let tempdir = tempfile::Builder::new()
+                    .prefix("sccache_test")
+                    .tempdir()
+                    .unwrap();
+                // `tarify_path` resolves every symlink in the path, so the expectations
+                // below have to be built from a path that has none of its own.
+                let root = dunce::canonicalize(tempdir.path()).unwrap();
+                let sysroot = root.join("sysroot");
+
+                // A real ELF, so that `add_executable_and_deps` can run ldd against it.
+                // Looked up on PATH rather than hardcoded as /bin/true, since not every
+                // system (e.g. NixOS) has it there.
+                fs::create_dir_all(sysroot.join("bin")).unwrap();
+                let true_bin = which::which("true").expect("`true` not found on PATH");
+                fs::copy(true_bin, sysroot.join("bin/rustc")).unwrap();
+
+                let rustlib = sysroot.join("lib/rustlib");
+                fs::create_dir_all(rustlib.join("fake-target/lib")).unwrap();
+                fs::create_dir_all(rustlib.join("src")).unwrap();
+                fs::write(rustlib.join("fake-target/lib/libstd.so"), []).unwrap();
+                fs::write(rustlib.join("src/lib.rs"), []).unwrap();
+                fs::write(rustlib.join("components"), "rustc\n").unwrap();
+                // The case this guards: rustc reports a libdir reached through a symlink.
+                std::os::unix::fs::symlink("lib", sysroot.join("lib64")).unwrap();
+
+                let pkg = tempdir.path().join("toolchain.tar.gz");
+                Box::new(RustToolchainPackager {
+                    env_vars: vec![],
+                    sysroot: sysroot.clone(),
+                    target_libdir: sysroot.join("lib64/rustlib/fake-target/lib"),
+                })
+                .package(&mut dist::PathTransformer::new())
+                .wait()
+                .unwrap()
+                .write_tar_gz(&mut fs::File::create(&pkg).unwrap())
+                .unwrap();
+
+                let mut buf = vec![];
+                flate2::read::GzDecoder::new(fs::File::open(&pkg).unwrap())
+                    .read_to_end(&mut buf)
+                    .unwrap();
+                let mut archive = tar::Archive::new(buf.as_slice());
+                let entries: Vec<(PathBuf, Option<PathBuf>)> = archive
+                    .entries()
+                    .unwrap()
+                    .map(|e| {
+                        let e = e.unwrap();
+                        (
+                            e.path().unwrap().into_owned(),
+                            e.link_name().unwrap().map(|l| l.into_owned()),
+                        )
+                    })
+                    .collect();
+
+                let tarified = |p: &Path| p.strip_prefix("/").unwrap().to_path_buf();
+                let has = |p: &Path| entries.iter().any(|(name, _)| *name == tarified(p));
+
+                // Contents land under the resolved libdir, not the `lib64` spelling.
+                assert!(has(&rustlib.join("fake-target/lib/libstd.so")));
+                assert!(has(&rustlib.join("components")));
+                assert!(has(&sysroot.join("bin/rustc")));
+                // ... and `lib64` is recorded as a symlink, so both spellings resolve on
+                // the server.
+                assert!(entries.iter().any(|(name, link)| {
+                    *name == tarified(&sysroot.join("lib64"))
+                        && link.as_deref() == Some(&sysroot.join("lib"))
+                }));
+
+                // `rustlib/src` is still excluded.
+                assert!(!has(&rustlib.join("src/lib.rs")));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod test {
+        use super::*;
+
+        use crate::test::utils::*;
+
+        #[test]
+        fn test_can_trim_this() {
+            use crate::test::utils::create_file;
+            let tempdir = crate::util::temp_dir().unwrap();
+            let tempdir = tempdir.path();
+
+            // With only one rlib file we should be fine
+            let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
+            assert!(can_trim_this(&rlib_file));
+
+            // Adding an ar from a staticlib (i.e., crate-type = ["staticlib", "rlib"]
+            // we need to refuse to allow trimming
+            let _ar_file = create_file(tempdir, "libtest.a", |_f| Ok(())).unwrap();
+            assert!(!can_trim_this(&rlib_file));
+
+            // Same for a cdylib, whose artifact shares the rlib's stem
+            let tempdir = tempfile::Builder::new()
+                .prefix("sccache_test")
+                .tempdir()
+                .unwrap();
+            let tempdir = tempdir.path();
+            let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
+            assert!(can_trim_this(&rlib_file));
+            let _so_file = create_file(tempdir, "libtest.so", |_f| Ok(())).unwrap();
+            assert!(!can_trim_this(&rlib_file));
+
+            // A wasm cdylib is the same case, minus the `lib` prefix
+            let tempdir = tempfile::Builder::new()
+                .prefix("sccache_test")
+                .tempdir()
+                .unwrap();
+            let tempdir = tempdir.path();
+            let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
+            assert!(can_trim_this(&rlib_file));
+            let _wasm_file = create_file(tempdir, "test.wasm", |_f| Ok(())).unwrap();
+            assert!(!can_trim_this(&rlib_file));
+        }
+
+        #[test]
+        fn test_crate_name_and_ext_from_lib_path() {
+            let dynamic_hashed = format!("{DLL_PREFIX}foo-abc123.{DLL_EXTENSION}");
+            let dynamic_hashless = format!("{DLL_PREFIX}crc_fast.{DLL_EXTENSION}");
+            let cases = [
+                ("libfoo-abc123.rlib", Some(("foo", "rlib", false))),
+                ("libfoo-abc123.rmeta", Some(("foo", "rmeta", false))),
+                ("libcrc_fast.rmeta", Some(("crc_fast", "rmeta", true))),
+                ("libcrc_fast.rlib", Some(("crc_fast", "rlib", true))),
+                (dynamic_hashed.as_str(), Some(("foo", DLL_EXTENSION, false))),
+                (
+                    dynamic_hashless.as_str(),
+                    Some(("crc_fast", DLL_EXTENSION, true)),
+                ),
+                ("foo.txt", None),
+                (
+                    "libxai_file_utils-abc123.rmeta",
+                    Some(("xai_file_utils", "rmeta", false)),
+                ),
+            ];
+
+            for (path, expected) in cases {
+                assert_eq!(crate_name_and_ext_from_lib_path(Path::new(path)), expected);
+            }
+        }
+
+        #[test]
+        fn test_maybe_add_cargo_toml() {
+            let (root, result_cargo_toml_path) = if cfg!(target_os = "windows") {
+                (
+                    r"C:\mozilla-source\mozilla-unified\third_party\rust",
+                    r"C:\mozilla-source\mozilla-unified\third_party\rust\wgpu-core\Cargo.toml",
+                )
+            } else {
+                (
+                    "/home/user/mozilla-source/mozilla-unified/third_party/rust",
+                    "/home/user/mozilla-source/mozilla-unified/third_party/rust/wgpu-core/Cargo.toml",
+                )
+            };
+
+            let wgpu_core = PathBuf::from(&root)
+                .join("wgpu-core")
+                .join("src")
+                .join("core.rs");
+            let wgpu_lib = PathBuf::from(&root)
+                .join("wgpu-core")
+                .join("src")
+                .join("lib.rs");
+            assert!(maybe_add_cargo_toml(&wgpu_core, false).is_none());
+            assert!(maybe_add_cargo_toml(&wgpu_core, true).is_none());
+            assert!(
+                maybe_add_cargo_toml(&wgpu_lib, false)
+                    == Some(PathBuf::from(&root).join("wgpu-core").join("Cargo.toml"))
+            );
+            assert!(
+                maybe_add_cargo_toml(&wgpu_lib, false).unwrap().to_str()
+                    == Some(result_cargo_toml_path)
+            );
+            assert!(maybe_add_cargo_toml(&wgpu_lib, true).is_none());
+        }
+
+        #[test]
+        fn test_parse_rustc_z_ls_pre_1_55() {
+            let output = "=External Dependencies=
+1 lucet_runtime
+2 lucet_runtime_internals-1ff6232b6940e924
+3 lucet_runtime_macros-c18e1952b835769e
+
+
+";
+            let res = parse_rustc_z_ls(output);
+            assert!(res.is_ok());
+            let res = res.unwrap();
+            assert_eq!(res.len(), 3);
+            assert_eq!(res[0], "lucet_runtime");
+            assert_eq!(res[1], "lucet_runtime_internals");
+            assert_eq!(res[2], "lucet_runtime_macros");
+        }
+
+        #[test]
+        fn test_parse_rustc_z_ls_post_1_55() {
+            // This was introduced in rust 1.55 by
+            // https://github.com/rust-lang/rust/commit/cef3ab75b12155e0582dd8b7710b7b901215fdd6
+            let output = "Crate info:
+name lucet_runtime
+hash 6c42566fc9757bba stable_crate_id StableCrateId(11157525371370257329)
+proc_macro false
+=External Dependencies=
+1 lucet_runtime
+2 lucet_runtime_internals-1ff6232b6940e924
+3 lucet_runtime_macros-c18e1952b835769e
+
+
+";
+            let res = parse_rustc_z_ls(output);
+            assert!(res.is_ok());
+            let res = res.unwrap();
+            assert_eq!(res.len(), 3);
+            assert_eq!(res[0], "lucet_runtime");
+            assert_eq!(res[1], "lucet_runtime_internals");
+            assert_eq!(res[2], "lucet_runtime_macros");
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn test_parse_rustc_z_ls_modern_no_hash_suffix() {
+            // Modern rustc (1.75+) prints extended metadata per dep line:
+            //   N libname[-hash] hash HASH host_hash ... kind ... public
+            // Crates without a -HASH suffix (as observed for crc_fast) appear as:
+            //   N crc_fast hash 05bce6... host_hash None kind Unconditional public
+            // The parser must extract just "crc_fast", not the entire trailing
+            // metadata, so that RustInputsPackager can match it against rmeta
+            // files in crate_link_paths.
+            let output = "Crate info:
+name xai_file_utils
+hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
+=External Dependencies=
+1 std-453218b5e9634890 hash c76be37888b32288681053863554e618 host_hash None kind Unconditional public
+2 core-5f5c0031517c19c4 hash 4e0d60221dfd8f9efa10e2a33c921b61 host_hash None kind Unconditional public
+3 crc_fast hash 05bce60290e56777e3ae6d3ddcc01e6c host_hash None kind Unconditional public
+4 crc-8c7d86e779319534 hash 49e85fac7c830ee1def0dd1674e740b0 host_hash None kind Unconditional public
+5 aws_sdk_s3-c49a342c963fe6e9 hash 119191ef3d4a8059aee3abebc4c4b5bf host_hash None kind Unconditional public
+
+";
+            let res = parse_rustc_z_ls(output).expect("modern rustc -Z ls output should parse");
+            assert_eq!(res.len(), 5);
+            assert_eq!(res[0], "std");
+            assert_eq!(res[1], "core");
+            assert_eq!(res[2], "crc_fast");
+            assert_eq!(res[3], "crc");
+            assert_eq!(res[4], "aws_sdk_s3");
+        }
+
+        #[test]
+        fn test_rlib_dep_reader_call() {
+            let mut env_vars = vec![];
+            if let Some(rustup_home) = std::env::var_os("RUSTUP_HOME") {
+                env_vars.push(("RUSTUP_HOME".into(), rustup_home));
+            }
+
+            // Try to find rustc via which first, then check CARGO_HOME.
+            // This handles both standard development setups (rustc in PATH)
+            // and CI environments (rustc only in CARGO_HOME/bin).
+            let rustc_path = if let Ok(path) = which::which("rustc") {
+                path
+            } else if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
+                PathBuf::from(cargo_home).join("bin").join("rustc")
+            } else {
+                panic!("rustc not found in PATH or CARGO_HOME")
+            };
+
+            let rlib_dep_reader = RlibDepReader::new_with_check(rustc_path, &env_vars);
+            let is_ok = rlib_dep_reader.is_ok();
+            // Unwrap so the error is reported in the test output
+            let _ = rlib_dep_reader.unwrap();
+            assert!(is_ok);
+        }
+
+        #[test]
+        fn test_rlib_dep_reader_parse_rustc_version() {
+            let v0 = RlibDepReader::parse_rustc_version("rustc 1.2.3 aaaa".as_bytes());
+            assert!(v0.is_ok());
+            let v0 = v0.unwrap();
+            assert_eq!(v0.major, 1);
+            assert_eq!(v0.minor, 2);
+            assert_eq!(v0.patch, 3);
+
+            assert!(RlibDepReader::parse_rustc_version("rutc 1.2.3 aaaa".as_bytes()).is_err());
+            assert!(RlibDepReader::parse_rustc_version("1.2.3".as_bytes()).is_err());
+        }
+
+        #[test]
+        fn test_rlib_dep_reader_get_correct_ls_arg() {
+            assert_eq!(
+                RlibDepReader::get_correct_ls_arg(Version::new(0, 73, 0)),
+                "ls"
+            );
+            assert_eq!(
+                RlibDepReader::get_correct_ls_arg(Version::new(1, 73, 0)),
+                "ls"
+            );
+            assert_eq!(
+                RlibDepReader::get_correct_ls_arg(Version::new(1, 73, 1)),
+                "ls"
+            );
+            assert_eq!(
+                RlibDepReader::get_correct_ls_arg(Version::new(1, 74, 0)),
+                "ls"
+            );
+            assert_eq!(
+                RlibDepReader::get_correct_ls_arg(Version::new(1, 74, 1)),
+                "ls"
+            );
+            assert_eq!(
+                RlibDepReader::get_correct_ls_arg(Version::new(1, 75, 0)),
+                "ls=root"
+            );
+            assert_eq!(
+                RlibDepReader::get_correct_ls_arg(Version::new(2, 73, 0)),
+                "ls=root"
+            );
+            assert_eq!(
+                RlibDepReader::get_correct_ls_arg(Version::new(2, 74, 0)),
+                "ls=root"
+            );
+        }
+
+        #[test]
+        fn test_write_inputs_parent_dir_components() {
+            use crate::dist::pkg::InputsPackager;
+
+            let tempdir = tempfile::Builder::new()
+                .prefix("sccache_test")
+                .tempdir()
+                .unwrap();
+            let root = dunce::canonicalize(tempdir.path()).unwrap();
+
+            fs::create_dir_all(root.join("sysdeps/nptl/bits")).unwrap();
+            fs::create_dir_all(root.join("sysdeps/nptl/bits-other")).unwrap();
+            fs::create_dir_all(root.join("sysdeps/x86/nptl/bits")).unwrap();
+            fs::create_dir_all(root.join("src/sub")).unwrap();
+            fs::create_dir_all(root.join("deps/empty_link_sub")).unwrap();
+            fs::write(root.join("sysdeps/nptl/mod.rs"), b"mod struct_mutex;\n").unwrap();
+            fs::write(
+                root.join("sysdeps/nptl/bits-other/sibling.rs"),
+                b"pub struct Sibling;\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("sysdeps/x86/nptl/bits/struct_mutex.rs"),
+                b"pub struct Mutex;\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("sysdeps/x86/nptl/bits/cond.rs"),
+                b"pub struct Cond;\n",
+            )
+            .unwrap();
+            fs::write(root.join("src/sub/helper.rs"), b"pub fn h() {}\n").unwrap();
+            fs::write(root.join("src/lib.rs"), b"mod sub;\n").unwrap();
+
+            let packager = Box::new(RustInputsPackager {
+                env_vars: vec![],
+                crate_link_paths: vec![root.join("deps/empty_link_sub/..")],
+                crate_types: CrateTypes {
+                    rlib: true,
+                    staticlib: false,
+                },
+                inputs: vec![
+                    root.join("sysdeps/nptl/mod.rs"),
+                    root.join("sysdeps/nptl/bits-other/sibling.rs"),
+                    root.join("sysdeps/nptl/bits/../../x86/nptl/bits/struct_mutex.rs"),
+                    root.join("sysdeps/nptl/bits/../../x86/nptl/bits/cond.rs"),
+                    root.join("src/sub/helper.rs"),
+                    root.join("src/sub/../lib.rs"),
+                ],
+                output_dirs: vec![root.clone()],
+                rlib_dep_reader: None,
+            });
+
+            let (contents, inputs) = packager
+                .describe_inputs(&mut dist::PathTransformer::new())
+                .wait()
+                .unwrap();
+
+            let mut pt = dist::PathTransformer::new();
+            let mut dist_rel = |rel: &str| pt.as_dist(root.join(rel)).unwrap();
+
+            assert_eq!(inputs, Default::default());
+            assert_eq!(contents.links, Default::default());
+
+            assert_eq!(
+                contents.dirs,
+                [
+                    "",
+                    "deps",
+                    "deps/empty_link_sub",
+                    "sysdeps/nptl/bits",
+                    "sysdeps/nptl",
+                    "src/sub",
+                ]
+                .into_iter()
+                .map(|rel| (dist_rel(rel), root.join(rel)))
+                .collect()
+            );
+
+            assert_eq!(
+                contents.files,
+                [
+                    "sysdeps/nptl/mod.rs",
+                    "sysdeps/nptl/bits-other/sibling.rs",
+                    "sysdeps/x86/nptl/bits/struct_mutex.rs",
+                    "sysdeps/x86/nptl/bits/cond.rs",
+                    "src/sub/helper.rs",
+                    "src/lib.rs",
+                ]
+                .into_iter()
+                .map(|rel| (dist_rel(rel), root.join(rel)))
+                .collect()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4360,157 +4524,6 @@ c:/foo/bar.rs:
         assert_eq!(
             pathvec!["c:/foo/abc.rs", "c:/foo/bar.rs", "c:/foo/baz.rs"],
             parse_dep_info(deps, "c:/bar/")
-        );
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_parse_rustc_z_ls_pre_1_55() {
-        let output = "=External Dependencies=
-1 lucet_runtime
-2 lucet_runtime_internals-1ff6232b6940e924
-3 lucet_runtime_macros-c18e1952b835769e
-
-
-";
-        let res = parse_rustc_z_ls(output);
-        assert!(res.is_ok());
-        let res = res.unwrap();
-        assert_eq!(res.len(), 3);
-        assert_eq!(res[0], "lucet_runtime");
-        assert_eq!(res[1], "lucet_runtime_internals");
-        assert_eq!(res[2], "lucet_runtime_macros");
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_parse_rustc_z_ls_post_1_55() {
-        // This was introduced in rust 1.55 by
-        // https://github.com/rust-lang/rust/commit/cef3ab75b12155e0582dd8b7710b7b901215fdd6
-        let output = "Crate info:
-name lucet_runtime
-hash 6c42566fc9757bba stable_crate_id StableCrateId(11157525371370257329)
-proc_macro false
-=External Dependencies=
-1 lucet_runtime
-2 lucet_runtime_internals-1ff6232b6940e924
-3 lucet_runtime_macros-c18e1952b835769e
-
-
-";
-        let res = parse_rustc_z_ls(output);
-        assert!(res.is_ok());
-        let res = res.unwrap();
-        assert_eq!(res.len(), 3);
-        assert_eq!(res[0], "lucet_runtime");
-        assert_eq!(res[1], "lucet_runtime_internals");
-        assert_eq!(res[2], "lucet_runtime_macros");
-    }
-
-    #[cfg(all(feature = "dist-client", not(windows)))]
-    #[test]
-    fn test_parse_rustc_z_ls_modern_no_hash_suffix() {
-        // Modern rustc (1.75+) prints extended metadata per dep line:
-        //   N libname[-hash] hash HASH host_hash ... kind ... public
-        // Crates without a -HASH suffix (as observed for crc_fast) appear as:
-        //   N crc_fast hash 05bce6... host_hash None kind Unconditional public
-        // The parser must extract just "crc_fast", not the entire trailing
-        // metadata, so that RustInputsPackager can match it against rmeta
-        // files in crate_link_paths.
-        let output = "Crate info:
-name xai_file_utils
-hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
-=External Dependencies=
-1 std-453218b5e9634890 hash c76be37888b32288681053863554e618 host_hash None kind Unconditional public
-2 core-5f5c0031517c19c4 hash 4e0d60221dfd8f9efa10e2a33c921b61 host_hash None kind Unconditional public
-3 crc_fast hash 05bce60290e56777e3ae6d3ddcc01e6c host_hash None kind Unconditional public
-4 crc-8c7d86e779319534 hash 49e85fac7c830ee1def0dd1674e740b0 host_hash None kind Unconditional public
-5 aws_sdk_s3-c49a342c963fe6e9 hash 119191ef3d4a8059aee3abebc4c4b5bf host_hash None kind Unconditional public
-
-";
-        let res = parse_rustc_z_ls(output).expect("modern rustc -Z ls output should parse");
-        assert_eq!(res.len(), 5);
-        assert_eq!(res[0], "std");
-        assert_eq!(res[1], "core");
-        assert_eq!(res[2], "crc_fast");
-        assert_eq!(res[3], "crc");
-        assert_eq!(res[4], "aws_sdk_s3");
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_rlib_dep_reader_call() {
-        let mut env_vars = vec![];
-        if let Some(rustup_home) = std::env::var_os("RUSTUP_HOME") {
-            env_vars.push(("RUSTUP_HOME".into(), rustup_home));
-        }
-
-        // Try to find rustc via which first, then check CARGO_HOME.
-        // This handles both standard development setups (rustc in PATH)
-        // and CI environments (rustc only in CARGO_HOME/bin).
-        let rustc_path = if let Ok(path) = which::which("rustc") {
-            path
-        } else if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
-            PathBuf::from(cargo_home).join("bin").join("rustc")
-        } else {
-            panic!("rustc not found in PATH or CARGO_HOME")
-        };
-
-        let rlib_dep_reader = RlibDepReader::new_with_check(rustc_path, &env_vars);
-        let is_ok = rlib_dep_reader.is_ok();
-        // Unwrap so the error is reported in the test output
-        let _ = rlib_dep_reader.unwrap();
-        assert!(is_ok);
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_rlib_dep_reader_parse_rustc_version() {
-        let v0 = RlibDepReader::parse_rustc_version("rustc 1.2.3 aaaa".as_bytes());
-        assert!(v0.is_ok());
-        let v0 = v0.unwrap();
-        assert_eq!(v0.major, 1);
-        assert_eq!(v0.minor, 2);
-        assert_eq!(v0.patch, 3);
-
-        assert!(RlibDepReader::parse_rustc_version("rutc 1.2.3 aaaa".as_bytes()).is_err());
-        assert!(RlibDepReader::parse_rustc_version("1.2.3".as_bytes()).is_err());
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_rlib_dep_reader_get_correct_ls_arg() {
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(Version::new(0, 73, 0)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(Version::new(1, 73, 0)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(Version::new(1, 73, 1)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(Version::new(1, 74, 0)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(Version::new(1, 74, 1)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(Version::new(1, 75, 0)),
-            "ls=root"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(Version::new(2, 73, 0)),
-            "ls=root"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(Version::new(2, 74, 0)),
-            "ls=root"
         );
     }
 
@@ -5918,101 +5931,5 @@ foo.rs:
         ));
         assert!(!is_rmeta_artifact_notification(b"not json\n"));
         assert!(!is_rmeta_artifact_notification(b""));
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_write_inputs_parent_dir_components() {
-        use crate::dist::pkg::InputsPackager;
-
-        let tempdir = tempfile::Builder::new()
-            .prefix("sccache_test")
-            .tempdir()
-            .unwrap();
-        let root = dunce::canonicalize(tempdir.path()).unwrap();
-
-        fs::create_dir_all(root.join("sysdeps/nptl/bits")).unwrap();
-        fs::create_dir_all(root.join("sysdeps/nptl/bits-other")).unwrap();
-        fs::create_dir_all(root.join("sysdeps/x86/nptl/bits")).unwrap();
-        fs::create_dir_all(root.join("src/sub")).unwrap();
-        fs::create_dir_all(root.join("deps/empty_link_sub")).unwrap();
-        fs::write(root.join("sysdeps/nptl/mod.rs"), b"mod struct_mutex;\n").unwrap();
-        fs::write(
-            root.join("sysdeps/nptl/bits-other/sibling.rs"),
-            b"pub struct Sibling;\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("sysdeps/x86/nptl/bits/struct_mutex.rs"),
-            b"pub struct Mutex;\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("sysdeps/x86/nptl/bits/cond.rs"),
-            b"pub struct Cond;\n",
-        )
-        .unwrap();
-        fs::write(root.join("src/sub/helper.rs"), b"pub fn h() {}\n").unwrap();
-        fs::write(root.join("src/lib.rs"), b"mod sub;\n").unwrap();
-
-        let packager = Box::new(RustInputsPackager {
-            env_vars: vec![],
-            crate_link_paths: vec![root.join("deps/empty_link_sub/..")],
-            crate_types: CrateTypes {
-                rlib: true,
-                staticlib: false,
-            },
-            inputs: vec![
-                root.join("sysdeps/nptl/mod.rs"),
-                root.join("sysdeps/nptl/bits-other/sibling.rs"),
-                root.join("sysdeps/nptl/bits/../../x86/nptl/bits/struct_mutex.rs"),
-                root.join("sysdeps/nptl/bits/../../x86/nptl/bits/cond.rs"),
-                root.join("src/sub/helper.rs"),
-                root.join("src/sub/../lib.rs"),
-            ],
-            output_dirs: vec![root.clone()],
-            rlib_dep_reader: None,
-        });
-
-        let (contents, inputs) = packager
-            .describe_inputs(&mut dist::PathTransformer::new())
-            .wait()
-            .unwrap();
-
-        let mut pt = dist::PathTransformer::new();
-        let mut dist_rel = |rel: &str| pt.as_dist(root.join(rel)).unwrap();
-
-        assert_eq!(inputs, Default::default());
-        assert_eq!(contents.links, Default::default());
-
-        assert_eq!(
-            contents.dirs,
-            [
-                "",
-                "deps",
-                "deps/empty_link_sub",
-                "sysdeps/nptl/bits",
-                "sysdeps/nptl",
-                "src/sub",
-            ]
-            .into_iter()
-            .map(|rel| (dist_rel(rel), root.join(rel)))
-            .collect()
-        );
-
-        assert_eq!(
-            contents.files,
-            [
-                "sysdeps/nptl/mod.rs",
-                "sysdeps/nptl/bits-other/sibling.rs",
-                "sysdeps/x86/nptl/bits/struct_mutex.rs",
-                "sysdeps/x86/nptl/bits/cond.rs",
-                "src/sub/helper.rs",
-                "src/lib.rs",
-            ]
-            .into_iter()
-            .map(|rel| (dist_rel(rel), root.join(rel)))
-            .collect()
-        );
     }
 }

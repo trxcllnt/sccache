@@ -353,14 +353,8 @@ mod client {
 
     #[cfg(all(
         test,
-        feature = "dist-client",
-        any(
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            target_os = "freebsd"
-        )
+        dist_client_toolchains,
+        any(target_os = "linux", target_os = "freebsd"),
     ))]
     mod test_dist {
         use crate::{config, dist::PathTransformer, errors::*, test::utils::create_file};

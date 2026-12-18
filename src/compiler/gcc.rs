@@ -222,6 +222,7 @@ impl CCompilerImpl for Gcc {
     fn version(&self) -> Option<String> {
         self.version.clone()
     }
+    #[cfg(feature = "dist-client")]
     fn extra_dist_files(&self) -> impl Iterator<Item = PathBuf> {
         self.specfiles.iter().cloned()
     }
