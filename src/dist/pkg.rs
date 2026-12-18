@@ -664,7 +664,7 @@ mod toolchain_impl {
     use super::*;
 
     #[async_trait]
-    impl<T: Send + Sync> pkg::ToolchainPackager for T {
+    impl<T: Send + Sync> ToolchainPackager for T {
         async fn package(
             self: Box<Self>,
             _: &mut dist::PathTransformer,
