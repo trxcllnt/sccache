@@ -49,6 +49,7 @@ impl Nvhpc {
     pub async fn read_native_arch<T>(
         creator: &mut T,
         exe: &Path,
+        cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> Option<String>
     where
@@ -57,10 +58,8 @@ impl Nvhpc {
         use bytes::Buf;
         use std::io::BufRead;
 
-        let mut cmd = creator.new_command_sync(exe);
-        cmd.env_clear()
-            .envs(env_vars.iter().map(|s| (&s.0, &s.1)))
-            .arg("-showme:command");
+        let mut cmd = creator.new_command_with_env(exe, env_vars.iter().map(|s| (&s.0, &s.1)));
+        cmd.arg("-showme:command").current_dir(cwd);
 
         let exe = if let Ok(out) = run_input_output(cmd, None).await {
             crate::util::which(
@@ -73,10 +72,8 @@ impl Nvhpc {
             exe.to_path_buf()
         };
 
-        let mut cmd = creator.new_command_sync(&exe);
-        cmd.env_clear()
-            .envs(env_vars.iter().map(|s| (&s.0, &s.1)))
-            .arg("-show");
+        let mut cmd = creator.new_command_with_env(&exe, env_vars.iter().map(|s| (&s.0, &s.1)));
+        cmd.arg("-show").current_dir(cwd);
 
         let output = run_input_output(cmd, None).await.ok()?;
 

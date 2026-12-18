@@ -262,11 +262,10 @@ where
     // The response file lives until rustc has run, see `arguments_for_spawn`.
     let (dep_info_arguments, _response_file) =
         arguments_for_spawn(executable, &dep_info_arguments, COMMAND_LINE_LIMIT)?;
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.args(&dep_info_arguments)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().map(|(k, v)| (k, v)));
+    cmd.args(&dep_info_arguments).current_dir(cwd);
     trace!("[{crate_name}]: get dep-info: {cmd}");
     // Output of command is in file under dep_file, so we ignore stdout&stderr
     let _dep_info = run_input_output(cmd, None).await?;
@@ -609,11 +608,10 @@ where
     // The response file lives until rustc has run, see `arguments_for_spawn`.
     let (arguments, _response_file) =
         arguments_for_spawn(executable, &arguments, COMMAND_LINE_LIMIT)?;
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.args(&arguments)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().map(|(k, v)| (k, v)));
+    cmd.args(&arguments).current_dir(cwd);
     trace!("get_compiler_outputs: {cmd}");
     let outputs = run_input_output(cmd, None).await?;
 
@@ -634,6 +632,7 @@ impl Rust {
     pub async fn new<T>(
         mut creator: T,
         executable: PathBuf,
+        cwd: &Path,
         env_vars: &[(OsString, OsString)],
         rustc_verbose_version: &str,
         dist_archive: Option<PathBuf>,
@@ -651,13 +650,13 @@ impl Rust {
             .to_string();
 
         // it's fine to use the `executable` directly no matter if proxied or not
-        let mut cmd = creator.new_command_sync(&executable);
+        let mut cmd =
+            creator.new_command_with_env(&executable, env_vars.iter().map(|(k, v)| (k, v)));
         cmd.stdout(process::Stdio::piped())
             .stderr(process::Stdio::null())
             .arg("--print=sysroot")
             .arg("--print=target-libdir")
-            .env_clear()
-            .envs(env_vars.to_vec());
+            .current_dir(cwd);
         let sysroot_and_libs = async {
             let output = run_input_output(cmd, None).await?;
             //debug!("output.and_then: {}", output);
@@ -820,15 +819,11 @@ where
     fn resolve_proxied_executable(
         &self,
         mut creator: T,
-        cwd: PathBuf,
+        cwd: &Path,
         env: &[(OsString, OsString)],
     ) -> Pin<Box<dyn Future<Output = Result<(PathBuf, FileTime)>> + Send>> {
-        let mut child = creator.new_command_sync(&self.proxy_executable);
-        child
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(env.to_vec())
-            .args(&["which", "rustc"]);
+        let mut child = creator.new_command_with_env(&self.proxy_executable, env.iter().cloned());
+        child.current_dir(cwd).args(&["which", "rustc"]);
 
         Box::pin(async move {
             let output = run_input_output(child, None)
@@ -873,6 +868,7 @@ impl RustupProxy {
         compiler_executable: &Path,
         proxy_name: &str,
         mut creator: T,
+        cwd: &Path,
         env: &[(OsString, OsString)],
     ) -> Result<Result<Option<Self>>>
     where
@@ -906,8 +902,8 @@ impl RustupProxy {
         // `rustc +stable` returns retcode 1 (!=0) if it is installed via i.e. rpm packages
 
         // verify rustc is proxy
-        let mut child = creator.new_command_sync(compiler_executable);
-        child.env_clear().envs(env.to_vec()).args(&["+stable"]);
+        let mut child = creator.new_command_with_env(compiler_executable, env.iter().cloned());
+        child.args(&["+stable"]).current_dir(cwd);
         let state = run_input_output(child, None).await.map(move |output| {
             if output.success() {
                 trace!("proxy: Found a compiler proxy managed by rustup");
@@ -969,8 +965,9 @@ impl RustupProxy {
             Ok(ProxyPath::None) => Ok(Ok(None)),
             Ok(ProxyPath::Candidate(proxy_executable)) => {
                 // verify the candidate is a rustup
-                let mut child = creator.new_command_sync(&proxy_executable);
-                child.env_clear().envs(env.to_vec()).args(&["--version"]);
+                let mut child =
+                    creator.new_command_with_env(&proxy_executable, env.iter().cloned());
+                child.args(&["--version"]).current_dir(cwd);
                 let rustup_candidate_check = run_input_output(child, None).await?;
 
                 let stdout = bytes_to_str(rustup_candidate_check.stdout)

@@ -95,6 +95,7 @@ pub struct Nvcc {
 }
 
 impl Nvcc {
+    #[allow(clippy::too_many_arguments)]
     pub async fn new_from_compiler<
         C,
         Arg: AsRef<OsStr>,
@@ -107,6 +108,7 @@ impl Nvcc {
         creator: &mut C,
         executable: Exe,
         args: Args,
+        cwd: &Path,
         env_vars: Envs,
         version: Option<String>,
         host_compiler: NvccHostCompiler,
@@ -154,6 +156,7 @@ impl Nvcc {
             creator,
             executable.as_ref(),
             args.iter(),
+            cwd,
             env_vars.iter().cloned(),
             &host_compiler,
         )
@@ -164,6 +167,7 @@ impl Nvcc {
             creator,
             executable.as_ref(),
             args.iter(),
+            cwd,
             env_vars.iter().cloned(),
             &host_compiler,
         )
@@ -174,6 +178,7 @@ impl Nvcc {
             creator,
             executable.as_ref(),
             args.iter(),
+            cwd,
             env_vars.iter().cloned(),
             &host_compiler,
         )
@@ -187,6 +192,7 @@ impl Nvcc {
             creator,
             executable.as_ref(),
             args.iter(),
+            cwd,
             env_vars.iter().cloned(),
             &host_compiler,
         )
@@ -217,6 +223,7 @@ impl Nvcc {
         creator: &mut C,
         executable: Exe,
         arguments: Args,
+        cwd: &Path,
         env_vars: Envs,
         host_compiler: &NvccHostCompiler,
     ) -> Result<Vec<String>>
@@ -227,6 +234,7 @@ impl Nvcc {
             creator,
             executable,
             arguments,
+            cwd,
             env_vars,
             host_compiler,
             "all",
@@ -246,6 +254,7 @@ impl Nvcc {
         creator: &mut C,
         executable: Exe,
         arguments: Args,
+        cwd: &Path,
         env_vars: Envs,
         host_compiler: &NvccHostCompiler,
     ) -> Result<Vec<String>>
@@ -256,6 +265,7 @@ impl Nvcc {
             creator,
             executable,
             arguments,
+            cwd,
             env_vars,
             host_compiler,
             "all-major",
@@ -275,6 +285,7 @@ impl Nvcc {
         creator: &mut C,
         executable: Exe,
         arguments: Args,
+        cwd: &Path,
         env_vars: Envs,
         host_compiler: &NvccHostCompiler,
     ) -> Result<Vec<String>>
@@ -285,6 +296,7 @@ impl Nvcc {
             creator,
             executable,
             arguments,
+            cwd,
             env_vars,
             host_compiler,
             "native",
@@ -304,6 +316,7 @@ impl Nvcc {
         creator: &mut C,
         executable: Exe,
         arguments: Args,
+        cwd: &Path,
         env_vars: Envs,
         host_compiler: &NvccHostCompiler,
         meta_arch: &str,
@@ -329,7 +342,7 @@ impl Nvcc {
         select_nvcc_subcommands(
             creator,
             executable.as_ref(),
-            Path::new("."),
+            cwd,
             &mut env_vars,
             &args,
             &NvccCompileFlag::Device,
@@ -368,6 +381,7 @@ impl Nvcc {
         creator: &mut C,
         executable: Exe,
         arguments: Args,
+        cwd: &Path,
         env_vars: Envs,
         host_compiler: &NvccHostCompiler,
     ) -> Result<Vec<PathBuf>>
@@ -403,7 +417,7 @@ impl Nvcc {
             let res = select_nvcc_subcommands(
                 creator,
                 executable.as_ref(),
-                Path::new("."),
+                cwd,
                 &mut env_vars,
                 &args,
                 &NvccCompileFlag::Device,
@@ -1748,13 +1762,13 @@ async fn select_nvcc_subcommands<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut nvcc_dryrun_cmd = creator.clone().new_command_sync(executable);
+    let mut nvcc_dryrun_cmd = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().map(|(k, v)| (k, v)));
 
     nvcc_dryrun_cmd
         .args(&[arguments, &["--dryrun".into(), "--keep".into()][..]].concat())
-        .env_clear()
-        .current_dir(cwd)
-        .envs(env_vars.iter().map(|(k, v)| (k, v)));
+        .current_dir(cwd);
 
     trace!(
         "[{}]: nvcc dryrun command: {nvcc_dryrun_cmd}",
@@ -2368,12 +2382,11 @@ where
         ..
     } = cmd;
 
-    let mut cmd = creator.clone().new_command_sync(exe);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(exe, env_vars.iter().map(|(k, v)| (k, v)));
 
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env_vars.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())));
+    cmd.args(args).current_dir(cwd);
 
     trace!("[{}]: run_nvcc_subcommand: {cmd}", output_path.display());
 

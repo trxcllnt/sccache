@@ -3266,7 +3266,7 @@ mod tests {
         Digest, OsStrExt, SimplifyPath, TimeMacroFinder, block_on, exit_status_from_code,
         hash_all_archives, hash_all_externs, resolve_compiler_avoiding_wrapper,
     };
-    use crate::test::utils::single_threaded_runtime;
+    use crate::{test::utils::single_threaded_runtime, util};
     use object::{
         Architecture, BinaryFormat, Endianness, SectionKind, write::Object as WriteObject,
     };
@@ -3312,9 +3312,7 @@ mod tests {
         ];
 
         let runtime = single_threaded_runtime();
-        let hashes = runtime
-            .block_on(hash_all_externs(&files, runtime.handle()))
-            .unwrap();
+        let hashes = util::block_on(&runtime, hash_all_externs(&files, runtime.handle())).unwrap();
         assert_eq!(hashes[0], hashes[1]);
         assert_ne!(hashes[0], hashes[2]);
     }
@@ -3359,9 +3357,7 @@ mod tests {
         ];
 
         let runtime = single_threaded_runtime();
-        let hashes = runtime
-            .block_on(hash_all_archives(&files, runtime.handle()))
-            .unwrap();
+        let hashes = util::block_on(&runtime, hash_all_archives(&files, runtime.handle())).unwrap();
         assert_eq!(hashes[0], hashes[1]);
         assert_ne!(hashes[0], hashes[2]);
     }

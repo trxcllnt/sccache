@@ -54,6 +54,7 @@ pub struct Gcc {
 }
 
 impl Gcc {
+    #[allow(clippy::too_many_arguments)]
     pub async fn new_from_compiler<
         C,
         Arg: AsRef<OsStr>,
@@ -66,6 +67,7 @@ impl Gcc {
         creator: &mut C,
         executable: Exe,
         args: Args,
+        cwd: &Path,
         env_vars: Envs,
         gplusplus: bool,
         version: Option<String>,
@@ -95,13 +97,14 @@ impl Gcc {
             creator,
             executable.as_ref(),
             args.clone(),
+            cwd,
             env_vars.clone(),
             "-v",
         )
         .await?;
 
         let native_archs =
-            Self::read_native_arch(creator, executable.as_ref(), env_vars.clone()).await;
+            Self::read_native_arch(creator, executable.as_ref(), cwd, env_vars.clone()).await;
 
         Ok(Self {
             assembler_digest,
@@ -125,6 +128,7 @@ impl Gcc {
         creator: &mut C,
         executable: Exe,
         args: Args,
+        cwd: &Path,
         env_vars: Envs,
         v_flag: &str,
     ) -> Result<Vec<PathBuf>>
@@ -142,12 +146,11 @@ impl Gcc {
         )
         .await?;
 
-        let mut cmd = creator.new_command_sync(executable.as_ref());
-        cmd.env_clear().envs(env_vars);
+        let mut cmd = creator.new_command_with_env(executable.as_ref(), env_vars);
         for arg in args {
             cmd.arg(arg);
         }
-        cmd.arg(v_flag).arg("-E").arg(&testfile);
+        cmd.arg(v_flag).arg("-E").arg(&testfile).current_dir(cwd);
 
         Ok(cmd
             .output()
@@ -173,6 +176,7 @@ impl Gcc {
     >(
         creator: &mut C,
         executable: Exe,
+        cwd: &Path,
         env_vars: Envs,
     ) -> Option<(String, String)>
     where
@@ -182,12 +186,11 @@ impl Gcc {
         use itertools::Itertools;
         use std::io::BufRead;
 
-        let mut cmd = creator.new_command_sync(executable.as_ref());
-        cmd.env_clear()
-            .envs(env_vars)
-            .arg("-Q")
+        let mut cmd = creator.new_command_with_env(executable.as_ref(), env_vars);
+        cmd.arg("-Q")
             .arg("-march=native")
-            .arg("--help=target");
+            .arg("--help=target")
+            .current_dir(cwd);
 
         let output = run_input_output(cmd, None).await.ok()?;
 
@@ -1253,10 +1256,10 @@ where
     };
 
     let list_headers = |headers, dependency_args: &[OsString], depfile: Option<&Path>| {
-        let mut cmd = creator.clone().new_command_sync(executable);
+        let mut cmd = creator
+            .clone()
+            .new_command_with_env(executable, env_vars.iter().map(|(k, v)| (k, v)));
         cmd.current_dir(cwd)
-            .env_clear()
-            .envs(env_vars.iter().cloned())
             .args(&compile_args)
             .args(dependency_args)
             .args(&header_listing_args(parsed_args, kind, headers, depfile));

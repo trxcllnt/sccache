@@ -2046,11 +2046,7 @@ where
             compiler_proxies_borrow
                 .get(path)
                 .map(|(compiler_proxy, _filetime)| {
-                    compiler_proxy.resolve_proxied_executable(
-                        creator.clone(),
-                        cwd.to_owned(),
-                        env.as_slice(),
-                    )
+                    compiler_proxy.resolve_proxied_executable(creator.clone(), cwd, env.as_slice())
                 });
 
         match resolve_proxied_executable {

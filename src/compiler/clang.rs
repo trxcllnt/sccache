@@ -61,11 +61,12 @@ impl Clang {
         }
     }
 
-    pub fn find_extra_gcc_toolchain_markers(exe: &Path) -> Vec<PathBuf> {
+    pub fn find_extra_gcc_toolchain_markers(exe: &Path, cwd: &Path) -> Vec<PathBuf> {
         use crate::compiler::c::print_compiler_file_named;
-        if let Some(path) = print_compiler_file_named(exe, "-print-file-name=crtbegin.o") {
+        if let Some(path) = print_compiler_file_named(exe, "-print-file-name=crtbegin.o", cwd) {
             vec![path]
-        } else if let Some(path) = print_compiler_file_named(exe, "-print-file-name=libgcc.a") {
+        } else if let Some(path) = print_compiler_file_named(exe, "-print-file-name=libgcc.a", cwd)
+        {
             vec![path]
         } else {
             vec![]

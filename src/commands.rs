@@ -557,6 +557,7 @@ fn handle_compile_response<T>(
     exe: &Path,
     cmdline: Vec<OsString>,
     cwd: &Path,
+    env_vars: Vec<(OsString, OsString)>,
     fallback_to_local_compile: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -624,6 +625,7 @@ where
         exe,
         cmdline,
         cwd,
+        env_vars,
         stdout,
         stderr,
     )
@@ -645,6 +647,7 @@ fn handle_compile_result<T>(
     exe: &Path,
     cmdline: Vec<OsString>,
     cwd: &Path,
+    env_vars: Vec<(OsString, OsString)>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<i32>
@@ -671,7 +674,7 @@ where
         }
     }
 
-    let mut cmd = creator.new_command_sync(exe);
+    let mut cmd = creator.new_command_with_env(exe, env_vars);
     cmd.args(&cmdline).current_dir(cwd);
     // `spawn` strips the jobserver from the environment, so without this
     // a compile we run ourselves (bins, tests, proc-macros, links) gets none
@@ -750,7 +753,7 @@ where
 {
     trace!("do_compile");
     let exe_path = crate::util::which_in(exe.as_os_str(), path.as_deref(), cwd)?;
-    let res = request_compile(&mut conn, &exe_path, &cmdline, cwd, env_vars)?;
+    let res = request_compile(&mut conn, &exe_path, &cmdline, cwd, env_vars.clone())?;
     handle_compile_response(
         creator,
         runtime,
@@ -759,6 +762,7 @@ where
         &exe_path,
         cmdline,
         cwd,
+        env_vars,
         fallback_to_local_compile,
         stdout,
         stderr,
@@ -808,7 +812,7 @@ where
         exe: exe_path.as_os_str().to_owned(),
         cwd: cwd.as_os_str().to_owned(),
         args: cmdline.clone(),
-        env_vars,
+        env_vars: env_vars.clone(),
     };
     let (compile_resp, finished, forwarded_notification) =
         util::block_on(runtime, service.compile_direct(compile, &mut *stderr))?;
@@ -822,6 +826,7 @@ where
         &exe_path,
         cmdline,
         cwd,
+        env_vars,
         stdout,
         stderr,
     )?;
@@ -1255,6 +1260,7 @@ mod test {
                     Path::new("/bin/sh"),
                     cmdline,
                     Path::new("/"),
+                    vec![],
                     &mut vec![],
                     &mut vec![],
                 )
@@ -1334,6 +1340,7 @@ mod test {
             exe,
             cmdline,
             cwd,
+            vec![],
             true,
             &mut stdout,
             &mut stderr,

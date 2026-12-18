@@ -232,12 +232,11 @@ impl CompileCommandImpl for SingleCompileCommand {
 
         trace!("[{out_pretty}]: Compiling locally");
 
-        let mut cmd = creator.clone().new_command_sync(executable);
+        let mut cmd = creator
+            .clone()
+            .new_command_with_env(executable, env_vars.iter().map(|(k, v)| (k, v)));
 
-        cmd.args(arguments)
-            .env_clear()
-            .current_dir(cwd)
-            .envs(env_vars.iter().map(|(k, v)| (k, v)));
+        cmd.args(arguments).current_dir(cwd);
 
         if *share_jobserver {
             cmd.share_jobserver();
@@ -607,7 +606,7 @@ where
     fn resolve_proxied_executable(
         &self,
         creator: T,
-        cwd: PathBuf,
+        cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> Pin<Box<dyn Future<Output = Result<(PathBuf, FileTime)>> + Send + 'static>>;
 
@@ -2309,8 +2308,10 @@ where
             _ => unreachable!(),
         }
     } else if is_llvm_llc(&executable) {
-        let mut cmd = creator.clone().new_command_sync(&executable);
-        cmd.arg("--version");
+        let mut cmd = creator
+            .clone()
+            .new_command_with_env(&executable, env.iter().map(|(k, v)| (k, v)));
+        cmd.arg("--version").current_dir(cwd);
 
         let output = run_input_output(cmd, None).await?;
 
@@ -2344,7 +2345,7 @@ where
         executable.as_path(),
         rustc_executable,
         env,
-        cwd.to_path_buf(),
+        cwd,
         dist_archive,
         pool.clone(),
     )
@@ -2371,21 +2372,23 @@ async fn resolve_rust_compiler<T>(
     executable: &Path,
     rustc_executable: &Path,
     env: &[(OsString, OsString)],
-    cwd: PathBuf,
+    cwd: &Path,
     dist_archive: Option<PathBuf>,
     pool: tokio::runtime::Handle,
 ) -> Result<(Box<dyn Compiler<T>>, Option<Box<dyn CompilerProxy<T>>>)>
 where
     T: CommandCreatorSync,
 {
-    let mut child = creator.clone().new_command_sync(executable);
+    let mut child = creator
+        .clone()
+        .new_command_with_env(executable, env.iter().map(|(k, v)| (k, v)));
     // We're wrapping rustc if the executable doesn't match the detected rustc_executable. In this case the wrapper
     // expects rustc as the first argument.
     if rustc_executable != executable {
         child.arg(rustc_executable);
     }
 
-    child.env_clear().envs(env.to_vec()).args(&["-vV"]);
+    child.args(&["-vV"]).current_dir(cwd);
 
     let rustc_vv = run_input_output(child, None).await.map(|output| {
         if let Ok(stdout) = bytes_to_str(&output.stdout[..])
@@ -2404,6 +2407,7 @@ where
                 rustc_executable,
                 "rustup",
                 creator.clone(),
+                cwd,
                 env,
             );
             let creator1 = creator.clone();
@@ -2454,6 +2458,7 @@ where
             Rust::new(
                 creator,
                 resolved_rustc,
+                cwd,
                 env,
                 &rustc_verbose_version,
                 dist_archive,
@@ -2530,16 +2535,18 @@ async fn assembler_version<T>(
     creator: &T,
     executable: &Path,
     extra_args: &[&str],
+    cwd: &Path,
     env: &[(OsString, OsString)],
 ) -> Option<String>
 where
     T: CommandCreatorSync,
 {
-    let mut cmd = creator.clone().new_command_sync(executable);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env.iter().map(|(k, v)| (k, v)));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .envs(env.iter().map(|s| (&s.0, &s.1)))
         .args(extra_args)
         .arg("-Wa,--version")
         // Empty input from stdin and the object to stdout, so that asking for a
@@ -2550,7 +2557,8 @@ where
         .arg("-c")
         .arg("-")
         .arg("-o")
-        .arg("-");
+        .arg("-")
+        .current_dir(cwd);
 
     trace!("assembler_version: {cmd}");
 
@@ -2589,12 +2597,14 @@ async fn assembler_path<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut cmd = creator.clone().new_command_sync(executable);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env.iter().map(|(k, v)| (k, v)));
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .envs(env.iter().map(|s| (&s.0, &s.1)))
         .args(extra_args)
-        .arg("-print-prog-name=as");
+        .arg("-print-prog-name=as")
+        .current_dir(cwd);
 
     trace!("assembler_path: {cmd}");
 
@@ -2642,7 +2652,7 @@ async fn detect_assembler<T>(
 where
     T: CommandCreatorSync,
 {
-    let version = assembler_version(creator, executable, extra_args, env).await;
+    let version = assembler_version(creator, executable, extra_args, cwd, env).await;
     let path = assembler_path(creator, executable, extra_args, cwd, env).await;
     let contents = match &path {
         Some(path) => Digest::from_file(path)
@@ -2745,13 +2755,15 @@ compiler_version=__VERSION__
 
     let executable = executable.as_ref().to_owned();
 
-    let mut cmd = creator.clone().new_command_sync(&executable);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(&executable, env.iter().map(|(k, v)| (k, v)));
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .envs(env.iter().map(|s| (&s.0, &s.1)))
         .args(arguments)
         .arg("-E")
-        .arg(&src);
+        .arg(&src)
+        .current_dir(cwd);
 
     let output = run_input_output(cmd, None)
         .await
@@ -2796,7 +2808,7 @@ compiler_version=__VERSION__
                         // kind.starts_with("apple-"), // is_appleclang
                         version, // version
                         assembler_digest,
-                        Clang::find_extra_gcc_toolchain_markers(&executable),
+                        Clang::find_extra_gcc_toolchain_markers(&executable, cwd),
                     )),
                     executable,
                     vec![],
@@ -2819,6 +2831,7 @@ compiler_version=__VERSION__
                     &mut creator,
                     &executable,
                     arguments.iter().cloned(),
+                    cwd,
                     env.iter().cloned(),
                     kind == "g++", // gplusplus
                     version,
@@ -2882,6 +2895,7 @@ compiler_version=__VERSION__
                     &mut creator,
                     &executable,
                     arguments.iter().cloned(),
+                    cwd,
                     env.iter().cloned(),
                     version,
                     host_compiler,
@@ -2896,17 +2910,20 @@ compiler_version=__VERSION__
             "nvc++" | "nvc" => {
                 let version = version.map(|s| s.replace(' ', ""));
                 trace!("Found {kind} (version: {})", version.as_ref().unwrap());
-                let native_arch = Nvhpc::read_native_arch(&mut creator, &executable, env).await;
+                let native_arch =
+                    Nvhpc::read_native_arch(&mut creator, &executable, cwd, env).await;
 
                 let openmpi = {
-                    let mut cmd = creator.clone().new_command_sync(&executable);
+                    let mut cmd = creator
+                        .clone()
+                        .new_command_with_env(&executable, env.iter().map(|(k, v)| (k, v)));
                     cmd.stdout(Stdio::piped())
                         .stderr(Stdio::piped())
-                        .envs(env.iter().map(|s| (&s.0, &s.1)))
                         .args(arguments)
                         .arg("-dD")
                         .arg("-c")
-                        .arg(&src);
+                        .arg(&src)
+                        .current_dir(cwd);
 
                     trace!("{cmd}");
 
@@ -2986,6 +3003,7 @@ mod test {
         mock_command::*,
         server::SccacheService,
         test::{mock_storage::MockStorage, utils::*},
+        util,
     };
     use fs::File;
     use std::io::{Cursor, Write};
@@ -3281,15 +3299,11 @@ mod test {
         let assembler = mk_bin(f.tempdir.path(), "tools/as").unwrap();
         next_command(&creator, Ok(MockChild::new(exit_status(0), "as\n", "")));
         let env = vec![(OsString::from("PATH"), OsString::from("tools"))];
-        let found = runtime
-            .block_on(assembler_path(
-                &creator,
-                Path::new("gcc"),
-                &[],
-                f.tempdir.path(),
-                &env,
-            ))
-            .unwrap();
+        let found = util::block_on(
+            &runtime,
+            assembler_path(&creator, Path::new("gcc"), &[], f.tempdir.path(), &env),
+        )
+        .unwrap();
         assert_eq!(assembler, dunce::canonicalize(found).unwrap());
     }
 
@@ -4137,7 +4151,7 @@ LLVM version: 6.0",
             o => panic!("Bad result from parse_arguments: {o:?}"),
         };
         let hasher2 = hasher.clone();
-        let (cached, res) = crate::util::block_on(&runtime, async {
+        let (cached, res) = util::block_on(&runtime, async {
             hasher2
                 .get_cached_or_compile(
                     &service,
@@ -4174,7 +4188,7 @@ LLVM version: 6.0",
         next_command(&creator, Ok(MockChild::new(exit_status(0), "", "")));
         // There should be no actual compiler invocation.
         let hasher2 = hasher.clone();
-        let (cached, res) = crate::util::block_on(&runtime, async {
+        let (cached, res) = util::block_on(&runtime, async {
             hasher2
                 .get_cached_or_compile(
                     &service,
@@ -4289,7 +4303,7 @@ LLVM version: 6.0",
             o => panic!("Bad result from parse_arguments: {o:?}"),
         };
         let hasher2 = hasher.clone();
-        let (cached, res) = crate::util::block_on(&runtime, async {
+        let (cached, res) = util::block_on(&runtime, async {
             hasher2
                 .get_cached_or_compile(
                     &service,
@@ -4332,7 +4346,7 @@ LLVM version: 6.0",
         });
         // There should be no actual compiler invocation.
         let hasher2 = hasher.clone();
-        let (cached, res) = crate::util::block_on(&runtime, async {
+        let (cached, res) = util::block_on(&runtime, async {
             hasher2
                 .get_cached_or_compile(
                     &service,
@@ -4442,7 +4456,7 @@ LLVM version: 6.0",
         // The cache will return an error.
         storage.next_get(Err(anyhow!("Source Error")));
         storage.next_get(Err(anyhow!("Object Error")));
-        let (cached, res) = crate::util::block_on(
+        let (cached, res) = util::block_on(
             &runtime,
             hasher.get_cached_or_compile(
                 &service,
@@ -4566,7 +4580,7 @@ LLVM version: 6.0",
         };
         storage.next_get(Err(anyhow!("Source error")));
         storage.next_get(Ok(Cache::Hit(entry.into())));
-        let (cached, _res) = crate::util::block_on(
+        let (cached, _res) = util::block_on(
             &runtime,
             hasher.get_cached_or_compile(
                 &service,
@@ -4685,7 +4699,7 @@ LLVM version: 6.0",
             o => panic!("Bad result from parse_arguments: {o:?}"),
         };
         let hasher2 = hasher.clone();
-        let (cached, res) = crate::util::block_on(&runtime, async {
+        let (cached, res) = util::block_on(&runtime, async {
             hasher2
                 .get_cached_or_compile(
                     &service,
@@ -4816,7 +4830,7 @@ LLVM version: 6.0",
             CompilerArguments::Ok(h) => h,
             o => panic!("Bad result from parse_arguments: {o:?}"),
         };
-        let (cached, res) = crate::util::block_on(&runtime, async {
+        let (cached, res) = util::block_on(&runtime, async {
             hasher
                 .get_cached_or_compile(
                     &service,
@@ -4926,7 +4940,7 @@ LLVM version: 6.0",
             CompilerArguments::Ok(h) => h,
             o => panic!("Bad result from parse_arguments: {:?}", o),
         };
-        let (cached, res) = crate::util::block_on(&runtime, async {
+        let (cached, res) = util::block_on(&runtime, async {
             hasher
                 .get_cached_or_compile(
                     &service,
@@ -5099,6 +5113,35 @@ LLVM version: 6.0",
                 String::from_utf8_lossy(&res.stderr)
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_single_compile_command_uses_only_client_env() {
+        let runtime = Runtime::new().unwrap();
+        let pending = crate::server::SccacheGauge::default();
+        let storage = Arc::new(MockStorage::new(None, false));
+        let service: server::SccacheService<ProcessCommandCreator> =
+            server::SccacheService::mock_with_storage(storage, runtime.handle().clone());
+        let client = crate::jobserver::Client::new_num(1);
+        let creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+        let cmd = SingleCompileCommand {
+            arguments: vec![],
+            cwd: std::env::temp_dir(),
+            env_vars: vec![("SCCACHE_TEST_ONLY".into(), "1".into())],
+            executable: "/usr/bin/env".into(),
+            out_pretty: String::new(),
+            share_jobserver: false,
+        };
+        let output = util::block_on(
+            &runtime,
+            cmd.execute(&service, &creator, pending.increment()),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "SCCACHE_TEST_ONLY=1\n"
+        );
     }
 }
 

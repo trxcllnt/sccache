@@ -737,6 +737,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
     #[cfg(feature = "dist-client")]
     fn get_toolchain_packager(&self) -> Box<dyn pkg::ToolchainPackager> {
         Box::new(CToolchainPackager {
+            cwd: std::env::current_dir().unwrap(),
             env_vars: vec![],
             executable: self.executable.clone(),
             extra_files: self.compiler.extra_dist_files().collect(),
@@ -1690,6 +1691,7 @@ impl<C: CCompilerImpl, T: CommandCreatorSync> Compilation<T> for CCompilation<C,
                                 obj_key,
                             }) as Box<dyn pkg::InputsPackager>,
                             Box::new(CToolchainPackager {
+                                cwd,
                                 executable,
                                 kind: compiler.kind(),
                                 env_vars: Vec::with_capacity(0),
@@ -1707,7 +1709,7 @@ impl<C: CCompilerImpl, T: CommandCreatorSync> Compilation<T> for CCompilation<C,
                                 compilation_outputs_as_iter(parsed_args.outputs.iter(), &cwd)
                                     .map(|obj| obj.dir)
                                     .collect::<Vec<_>>();
-                            dirs.push(cwd);
+                            dirs.push(cwd.clone());
                             dirs
                         },
                         parsed_args,
@@ -1718,6 +1720,7 @@ impl<C: CCompilerImpl, T: CommandCreatorSync> Compilation<T> for CCompilation<C,
                     });
 
                     let toolchain_packager = Box::new(CToolchainPackager {
+                        cwd,
                         env_vars,
                         executable,
                         kind: compiler.kind(),
@@ -2067,9 +2070,10 @@ impl<'a> HashKeyParams<'a> {
 
 // Helper to use -print-file-name and -print-prog-name to look up
 // files by path.
-pub fn print_compiler_file_named(executable: &Path, arg: &str) -> Option<PathBuf> {
+pub fn print_compiler_file_named(executable: &Path, arg: &str, cwd: &Path) -> Option<PathBuf> {
     let mut output = std::process::Command::new(executable)
         .arg(arg)
+        .current_dir(cwd)
         .output()
         .ok()?;
     debug!(
@@ -2110,6 +2114,7 @@ struct CInputsPackager<I: CCompilerImpl, T: CommandCreatorSync> {
 
 #[allow(unused)]
 struct CToolchainPackager {
+    cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
     executable: PathBuf,
     kind: CCompilerKind,
@@ -2252,7 +2257,8 @@ mod dist_c {
 
                 // Helper to use -print-file-name and -print-prog-name to look up
                 // files by path.
-                let named_file = |arg: &str| print_compiler_file_named(&self.executable, arg);
+                let named_file =
+                    |arg: &str| print_compiler_file_named(&self.executable, arg, &self.cwd);
 
                 // Helper to add a named file/program by to the package.
                 // We ignore the case where the file doesn't exist, as we don't need it.

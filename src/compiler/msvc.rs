@@ -168,7 +168,7 @@ where
     .await?
     .context("Failed to write temporary file")?;
 
-    let mut cmd = creator.new_command_sync(&exe);
+    let mut cmd = creator.new_command_with_env(&exe, env.iter().map(|(k, v)| (k, v)));
     // clang.exe on Windows reports the same set of built-in preprocessor defines as clang-cl,
     // but it doesn't accept MSVC commandline arguments unless you pass --driver-mode=cl.
     // clang-cl.exe will accept this argument as well, so always add it in this case.
@@ -178,9 +178,7 @@ where
     cmd.args(&["-nologo", "-showIncludes", "-c", "-Fonul", "-I.", "-E"])
         .arg(&input)
         .current_dir(tempdir.path());
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
+
     trace!("detect_showincludes_prefix: {cmd:?}");
 
     let output = run_input_output(cmd, None).await?;
@@ -1208,8 +1206,9 @@ where
         .chain(Some(input_arg.as_os_str()))
         .collect::<Vec<_>>();
 
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.current_dir(cwd).env_clear().envs(env_vars);
+    let mut cmd = creator.clone().new_command_with_env(executable, env_vars);
+
+    cmd.current_dir(cwd);
 
     for arg in args {
         cmd.arg(arg);

@@ -302,10 +302,10 @@ where
     // preprocessor output is discarded. The default target name is the basename
     // of the input file, with the extension .o. With the option --make-target
     // you can specify a target name which overrules the default target name.
-    let mut cmd = creator.clone().new_command_sync(executable);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().map(|(k, v)| (k, v)));
     cmd.current_dir(cwd)
-        .env_clear()
-        .envs(env_vars.to_vec())
         .args(&parsed_args.preprocessor_args)
         .args(&parsed_args.common_args)
         .arg("-Em")

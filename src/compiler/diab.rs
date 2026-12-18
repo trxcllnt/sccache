@@ -390,8 +390,10 @@ where
             )
             .chain(std::iter::once(parsed_args.input.as_os_str()));
 
-        let mut cmd = creator.clone().new_command_sync(executable);
-        cmd.current_dir(cwd).env_clear().envs(env_vars.to_vec());
+        let mut cmd = creator
+            .clone()
+            .new_command_with_env(executable, env_vars.iter().map(|(k, v)| (k, v)));
+        cmd.current_dir(cwd);
 
         for arg in args {
             cmd.arg(arg);
@@ -445,8 +447,10 @@ where
             )
             .chain(std::iter::once(parsed_args.input.as_os_str()));
 
-        let mut cmd = creator.clone().new_command_sync(executable);
-        cmd.current_dir(cwd).env_clear().envs(env_vars.to_vec());
+        let mut cmd = creator
+            .clone()
+            .new_command_with_env(executable, env_vars.iter().map(|(k, v)| (k, v)));
+        cmd.current_dir(cwd);
 
         for arg in args {
             cmd.arg(arg);
