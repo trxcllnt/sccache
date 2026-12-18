@@ -2067,7 +2067,7 @@ impl<'a> HashKeyParams<'a> {
 
 // Helper to use -print-file-name and -print-prog-name to look up
 // files by path.
-pub fn named_file(executable: &Path, arg: &str) -> Option<PathBuf> {
+pub fn print_compiler_file_named(executable: &Path, arg: &str) -> Option<PathBuf> {
     let mut output = std::process::Command::new(executable)
         .arg(arg)
         .output()
@@ -2177,12 +2177,6 @@ mod dist_c {
         Ok(dist_files)
     }
 
-    impl CToolchainPackager {
-        pub fn named_file(exe: &Path, arg: &str) -> Option<PathBuf> {
-            named_file(exe, arg)
-        }
-    }
-
     #[async_trait]
     impl<I: CCompilerImpl, T: CommandCreatorSync> pkg::InputsPackager for CInputsPackager<I, T> {
         async fn describe_inputs(
@@ -2258,7 +2252,7 @@ mod dist_c {
 
                 // Helper to use -print-file-name and -print-prog-name to look up
                 // files by path.
-                let named_file = |arg: &str| Self::named_file(&self.executable, arg);
+                let named_file = |arg: &str| print_compiler_file_named(&self.executable, arg);
 
                 // Helper to add a named file/program by to the package.
                 // We ignore the case where the file doesn't exist, as we don't need it.

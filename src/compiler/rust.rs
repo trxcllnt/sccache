@@ -3122,6 +3122,7 @@ mod dist_rust {
         }
     }
 
+    #[allow(unused)]
     pub(crate) struct RustToolchainPackager {
         pub(crate) env_vars: Vec<(OsString, OsString)>,
         pub(crate) sysroot: PathBuf,
@@ -3212,14 +3213,13 @@ mod dist_rust {
             }
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
         mod test {
             use super::*;
 
             use crate::test::utils::*;
 
             #[test]
-            #[cfg(target_os = "linux")]
             fn test_rustlib_dir() {
                 // A self-contained toolchain, as unpacked by rustup.
                 assert_eq!(
@@ -3239,7 +3239,6 @@ mod dist_rust {
             }
 
             #[test]
-            #[cfg(target_os = "linux")]
             fn test_needed_rustlib_entries() {
                 let tempdir = tempfile::Builder::new()
                     .prefix("sccache_test")
@@ -3268,7 +3267,6 @@ mod dist_rust {
             }
 
             #[test]
-            #[cfg(target_os = "linux")]
             fn test_toolchain_package_through_symlinked_libdir() {
                 use crate::dist::pkg::ToolchainPackager;
                 use std::io::Read;
