@@ -3450,6 +3450,17 @@ mod test {
     }
 
     #[test]
+    fn test_parse_device_debug_flag_before_md() {
+        let a = parses!(
+            "-G", "-MD", "-MT", "foo.o", "-MF", "foo.o.d", "-x", "cu", "-c", "foo.c", "-o", "foo.o"
+        );
+        assert_eq!(Some("foo.c"), a.input.to_str());
+        assert_eq!(ovec!["-MD"], a.write_depfile_args);
+        assert_eq!(ovec!["-MF", "foo.o.d", "-MT", "foo.o"], a.dependency_args);
+        assert_eq!(ovec!["-G", "-c"], a.common_args);
+    }
+
+    #[test]
     fn test_parse_generate_code_flags() {
         let a = parses!(
             "-x",
