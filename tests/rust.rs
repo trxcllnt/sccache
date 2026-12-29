@@ -58,6 +58,9 @@ impl CargoTest {
         cmd.current_dir(tests_dir().join("test-crate"))
             .env_remove("CARGO_BUILD_TARGET")
             .env("CARGO_TARGET_DIR", self.tempdir.path().join("cargo"))
+            // Keep intermediates in the per-test target dir even when the outer
+            // `cargo test` sets a build-dir or cargo's default moves it (rust-lang/cargo#16147).
+            .env("CARGO_BUILD_BUILD_DIR", self.tempdir.path().join("cargo"))
             // Explicitly disable incremental compilation, which sccache doesn't cache by default.
             .env("CARGO_INCREMENTAL", "0")
             .env("TEST_ENV_VAR", "1");
@@ -714,6 +717,7 @@ fn cargo_build_with_env(
         .args(["build", "--color=never", "--target-dir"])
         .arg(&target_dir)
         .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_BUILD_BUILD_DIR", &target_dir)
         .envs(env.iter().copied())
         .current_dir(checkout)
         .assert()
@@ -1066,6 +1070,7 @@ fn test_rust_cargo_proc_macro_in_another_target_dir() -> Result<()> {
             .env_remove("CARGO_TARGET_DIR")
             .args(["build", "--color=never", "--target-dir"])
             .arg(root.join(target_dir))
+            .env("CARGO_BUILD_BUILD_DIR", root.join(target_dir))
             .current_dir(&src)
             .assert()
             .try_success()?;

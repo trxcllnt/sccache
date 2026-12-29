@@ -166,6 +166,7 @@ jobs:
             # Oldest supported version, keep in sync with README.md
             rustc: "1.92.0"
             extra_desc: cuda12.9
+            build_dir_check: true
           # # M1 CPU
           - os: macos-15
           - os: macos-15-intel
@@ -316,6 +317,17 @@ jobs:
           RUSTC_WRAPPER: ""
           # Only instrument when coverage is collected (same condition as the grcov steps).
           RUSTFLAGS: ${{ (needs.checks.outputs.has-codecov-token == 'true' && matrix.no_coverage != 'true') && '-Cinstrument-coverage -Copt-level=0 -Coverflow-checks=off' || '-Copt-level=0 -Coverflow-checks=off' }}
+
+      # Catches tests that assume intermediates live under target/ (#2520, rust-lang/cargo#16147).
+      # A separate target dir keeps this uninstrumented build from replacing the coverage binaries.
+      - if: ${{ matrix.build_dir_check }}
+        name: Execute tests with an external build-dir
+        run: cargo test --locked --test sccache_rustc --test sccache_cargo --test cache_hit_rate
+        env:
+          CARGO_BUILD_BUILD_DIR: "{cargo-cache-home}/build/{workspace-path-hash}"
+          CARGO_TARGET_DIR: target/build-dir-check
+          CARGO_INCREMENTAL: "0"
+          RUSTC_WRAPPER: ""
 
       - name: Upload failure
         if: failure()
