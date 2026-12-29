@@ -726,7 +726,7 @@ dependencies = [
  "futures",
  "futures-lite 1.13.0",
  "globset",
- "hostname 0.3.1",
+ "hostname",
  "lapin",
  "log",
  "once_cell",
@@ -2131,17 +2131,6 @@ dependencies = [
  "libc",
  "match_cfg",
  "winapi",
-]
-
-[[package]]
-name = "hostname"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "617aaa3557aef3810a6369d0a99fac8a080891b68bd9f9812a1eeda0c0730cbd"
-dependencies = [
- "cfg-if 1.0.5",
- "libc",
- "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -4855,7 +4844,7 @@ dependencies = [
  "socket2",
  "strip-ansi-escapes",
  "sysinfo",
- "syslog",
+ "syslog-tracing",
  "tar",
  "temp-env",
  "tempfile",
@@ -5440,15 +5429,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "syslog"
-version = "7.0.0"
+name = "syslog-tracing"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "019f1500a13379b7d051455df397c75770de6311a7a188a699499502704d9f10"
+checksum = "b64e4bea816cc96d55a029c5f2edd67b9292e4ea8ae49fdc9c59b23ecd25aaf7"
 dependencies = [
- "hostname 0.4.2",
  "libc",
- "log",
- "time",
+ "tracing-core",
+ "tracing-subscriber",
 ]
 
 [[package]]

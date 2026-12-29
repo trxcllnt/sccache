@@ -26,7 +26,7 @@ macro_rules! vec_from {
 
 pub mod client;
 pub mod compilers;
-#[cfg(feature = "dist-tests")]
+#[cfg(sccache_dist_server)]
 pub mod dist;
 pub mod stats;
 
@@ -58,7 +58,17 @@ pub fn tests_dir() -> PathBuf {
 }
 
 pub fn sccache_debug() -> bool {
-    env::var_os("SCCACHE_DEBUG").is_some()
+    env::var_os("SCCACHE_DEBUG").map(|val| val == "1").is_some()
+}
+
+pub fn sccache_debug_filters() -> String {
+    // Prefer sccache=trace if SCCACHE_DEBUG=1
+    sccache_debug()
+        .then_some("celery=info,sccache=trace,tower_http=debug,axum::rejection=trace")
+        .or(env::var("SCCACHE_SERVER_LOG").ok().as_deref())
+        .or(env::var("SCCACHE_LOG").ok().as_deref())
+        .unwrap_or("celery=info,sccache=debug,tower_http=debug,axum::rejection=trace")
+        .to_owned()
 }
 
 /// A temporary directory that is left on disk when `SCCACHE_DEBUG` is set.

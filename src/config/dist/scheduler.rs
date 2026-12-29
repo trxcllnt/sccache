@@ -14,7 +14,7 @@
 
 use crate::{
     config::{
-        Loadable, Valid,
+        Loadable, LogOutput, Valid,
         cache::{Azure, AzureAuth, Cache, Caches},
         dist::{Keepalive, MessageBroker, Metrics},
         utils::{deserialize_string_or_list, deserialize_string_or_seq_to_map},
@@ -48,6 +48,9 @@ pub struct Config {
 
     #[serde(default)]
     pub keepalive: Keepalive,
+
+    #[serde(default = "defaults::default_log_outputs")]
+    pub log: HashMap<String, LogOutput>,
 
     #[serde(default = "defaults::default_max_body_size")]
     pub max_body_size: usize,
@@ -98,6 +101,7 @@ impl Default for Config {
             heartbeat_interval_ms: defaults::default_heartbeat_interval(),
             job_time_limit_secs: defaults::default_job_time_limit(),
             keepalive: Keepalive::default(),
+            log: defaults::default_log_outputs(),
             max_body_size: defaults::default_max_body_size(),
             max_concurrent_streams: None,
             message_broker: None,
@@ -371,7 +375,10 @@ pub mod defaults {
 
     use std::str::FromStr;
 
-    pub use crate::config::dist::defaults::{default_heartbeat_interval, default_shutdown_timeout};
+    pub use crate::config::{
+        defaults::default_log_outputs,
+        dist::defaults::{default_heartbeat_interval, default_shutdown_timeout},
+    };
 
     pub fn default_auth() -> Vec<Auth> {
         vec![Auth::Insecure]
@@ -640,6 +647,10 @@ mod test {
             actor = "*"
             username = "*"
 
+            [log.stdout]
+            target = "stdout"
+            filter = "debug"
+
             [metrics.prometheus]
             type = "push"
             endpoint = "http://127.0.0.1:9091/metrics/job/scheduler-1"
@@ -704,6 +715,14 @@ mod test {
                         rate_limit_on_error_window_size_secs: None,
                     },
                 ],
+                log: [(
+                    "stdout".into(),
+                    LogOutput::Stdout {
+                        filter: "debug".into()
+                    }
+                )]
+                .into_iter()
+                .collect(),
                 public_addr: SocketAddr::from_str("127.0.0.1:10500").unwrap(),
                 job_time_limit_secs: 1200,
                 message_broker: Some("amqp://127.0.0.1:5672//".into()),

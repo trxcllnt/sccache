@@ -40,6 +40,7 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process,
+    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -398,7 +399,7 @@ pub(crate) fn request_stats_with_cache_mode(
         .context("Failed to get effective cache mode from server")?;
 
     let cache_mode = match response {
-        Response::StorageHandshake(info) => CacheMode::try_from(info.cache_mode.as_str())?,
+        Response::StorageHandshake(info) => CacheMode::from_str(info.cache_mode.as_str())?,
         _ => bail!("Unexpected server response!"),
     };
     Ok((stats, cache_mode))

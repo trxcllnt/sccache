@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "dist-server")]
+use crate::config::LogOutput;
 use crate::{errors::*, mock_command::ProcessOutput};
 use async_trait::async_trait;
 use bytes::Buf;
@@ -110,31 +112,79 @@ pub fn env_info() -> String {
 }
 
 #[cfg(feature = "dist-server")]
-pub fn init_logging() {
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+pub fn init_logging<'a, I: Iterator<Item = (&'a String, &'a LogOutput)>>(
+    log: I,
+    proc_name: &'a str,
+    is_daemon: bool,
+) -> Result<()> {
+    use crate::config::LogOutput;
+    use tracing_subscriber::{
+        EnvFilter, Layer, Registry, layer::SubscriberExt, util::SubscriberInitExt,
+    };
 
-    if std::env::var(crate::LOGGING_ENV).is_ok() {
-        match tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::EnvFilter::try_from_env(crate::LOGGING_ENV).unwrap_or_else(
-                    |_| {
-                        // axum logs rejections from built-in extractors with the `axum::rejection`
-                        // target, at `TRACE` level. `axum::rejection=trace` enables showing those events
-                        format!(
-                            "{}=debug,tower_http=debug,axum::rejection=trace",
-                            env!("CARGO_CRATE_NAME")
-                        )
-                        .into()
-                    },
-                ),
-            )
-            .with(tracing_subscriber::fmt::layer())
-            .try_init()
-        {
-            Ok(_) => (),
-            Err(e) => panic!("Failed to initialize logging: {e:?}"),
-        }
-    }
+    // axum logs rejections from built-in extractors with the `axum::rejection`
+    // target, at `TRACE` level. `axum::rejection=trace` enables showing those events
+    let default_directives = format!(
+        "celery=info,{}=info,tower_http=info,axum::rejection=trace",
+        env!("CARGO_CRATE_NAME")
+    );
+
+    let mut env_filter = std::env::var(crate::LOGGING_ENV).ok();
+    let default_log_file_path = if is_daemon {
+        std::env::current_dir()
+            .ok()
+            .map(|cwd| cwd.join(proc_name).with_added_extension("log"))
+    } else {
+        None
+    };
+
+    let env_layer = if let Some(path) = std::env::var_os("SCCACHE_ERROR_LOG") {
+        Some((
+            "default".to_owned(),
+            LogOutput::File {
+                path: path.into(),
+                filter: env_filter
+                    .take()
+                    .unwrap_or_else(|| default_directives.clone()),
+            },
+        ))
+    } else {
+        env_filter.map(|filter| {
+            if let Some(path) = default_log_file_path {
+                ("default".to_owned(), LogOutput::File { path, filter })
+            } else {
+                ("default".to_owned(), LogOutput::Stdout { filter })
+            }
+        })
+    };
+
+    let layers = log
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .chain(env_layer)
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+        .map(|output| {
+            let output = if let LogOutput::Syslog { filter, name } = output {
+                LogOutput::Syslog {
+                    filter,
+                    name: name.or_else(|| Some(proc_name.to_owned())),
+                }
+            } else {
+                output
+            };
+            output.try_into()
+        })
+        .reduce(
+            |prev: Result<Box<dyn Layer<Registry> + Send + Sync>>, next| {
+                prev.and_then(|prev| next.map(|next| prev.and_then(next).boxed()))
+            },
+        )
+        .unwrap_or_else(|| Ok(EnvFilter::builder().parse_lossy(default_directives).boxed()))?;
+
+    tracing_subscriber::registry()
+        .with(layers)
+        .try_init()
+        .context("Failed to initialize logging")
 }
 
 // TODO: paths (particularly outputs, which are accessed by an unsandboxed program)

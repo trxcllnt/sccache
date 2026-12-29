@@ -209,7 +209,7 @@ impl Storage for DiskCache {
     async fn get_path(&self, key: &str) -> Result<GetPathResult> {
         self.lru.lock().await.get_or_init().map(|lru| {
             lru.get_abs_path(key)
-                .map_or_else(|| GetPathResult::Miss, GetPathResult::Found)
+                .map_or(GetPathResult::Miss, GetPathResult::Found)
         })
     }
 

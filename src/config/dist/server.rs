@@ -14,7 +14,7 @@
 
 use crate::{
     config::{
-        Loadable, Valid,
+        Loadable, LogOutput, Valid,
         cache::{Azure, AzureAuth, Cache, Caches},
         dist::{MessageBroker, Metrics},
         utils::{deserialize_command_or_list, deserialize_string_or_seq_to_map},
@@ -52,6 +52,9 @@ pub struct Config {
 
     #[serde(default = "defaults::default_heartbeat_interval")]
     pub heartbeat_interval_ms: u64,
+
+    #[serde(default = "defaults::default_log_outputs")]
+    pub log: HashMap<String, LogOutput>,
 
     #[serde_as(as = "FromInto<f64>")]
     #[serde(default)]
@@ -104,6 +107,7 @@ impl Default for Config {
             cache_dir: defaults::default_disk_cache_dir(),
             health_check_bind_addr: None,
             heartbeat_interval_ms: defaults::default_heartbeat_interval(),
+            log: defaults::default_log_outputs(),
             max_per_core_load: Percent::default(),
             max_per_core_prefetch: Percent::default(),
             message_broker: None,
@@ -460,7 +464,7 @@ pub mod defaults {
 
     pub use crate::config::{
         client::defaults::default_disk_cache_size,
-        defaults::default_disk_cache_dir,
+        defaults::{default_disk_cache_dir, default_log_outputs},
         dist::defaults::{default_heartbeat_interval, default_shutdown_timeout},
     };
 
@@ -879,6 +883,10 @@ mod test {
             WINEDEBUG = "-all"
             XDG_RUNTIME_DIR = "/tmp/run/user/0"
 
+            [log.stdout]
+            target = "stdout"
+            filter = "debug"
+
             [message_broker]
             addr = "amqp://127.0.0.1:5672//"
 
@@ -923,6 +931,14 @@ mod test {
                     ]),
                 }),
                 cache_dir: PathBuf::from("/tmp/toolchains"),
+                log: [(
+                    "stdout".into(),
+                    LogOutput::Stdout {
+                        filter: "debug".into()
+                    }
+                )]
+                .into_iter()
+                .collect(),
                 max_per_core_load: 1.25.into(),
                 max_per_core_prefetch: 1.0.into(),
                 message_broker: Some("amqp://127.0.0.1:5672//".into()),

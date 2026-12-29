@@ -23,4 +23,6 @@ mod hip;
 #[cfg(feature = "dist-tests")]
 mod oauth;
 mod rust;
+#[cfg(sccache_dist_server)]
+mod scheduler;
 mod server;

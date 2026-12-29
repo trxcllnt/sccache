@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use memmap2::Mmap;
 use std::{
+    str::FromStr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -162,7 +163,7 @@ impl Storage for IpcStorage {
     }
 
     async fn check(&self) -> Result<CacheMode> {
-        CacheMode::try_from(self.handshake.cache_mode.as_str())
+        CacheMode::from_str(self.handshake.cache_mode.as_str())
     }
 
     async fn location(&self) -> String {

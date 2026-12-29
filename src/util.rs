@@ -1835,35 +1835,71 @@ fn close_inherited_fds(preserve: &[RawFd]) {
     }
 }
 
+/// This is a no-op on Windows.
+#[cfg(windows)]
+pub fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()> {
+    Ok(())
+}
+
 /// Pipe `cmd`'s stdio to `/dev/null`, unless a specific env var is set.
 ///
 /// `preserve_fds` lists descriptors the caller opened before daemonizing and
 /// still needs afterwards; everything else inherited is closed.
 #[cfg(not(windows))]
 pub fn daemonize(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
-    use daemonix::Daemonize;
+    use daemonix::Outcome;
     use std::env;
-    use std::mem;
 
     match env::var("SCCACHE_NO_DAEMON") {
         Ok(ref val) if val == "1" => {}
-        _ => {
-            // umask() gets the current mask and sets a new one.
-            let mask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0));
-            // set it back
-            rustix::process::umask(mask);
-            #[cfg(target_os = "linux")]
-            let mut daemon = Daemonize::new().umask(mask.bits());
-            #[cfg(not(target_os = "linux"))]
-            let mut daemon = Daemonize::new().umask(mask.bits() as u32);
-
-            if let Some(pidfile) = env::var_os("SCCACHE_PID_FILE") {
-                daemon = daemon.pid_file(pidfile);
+        _ => match daemonize_with_parent() {
+            Outcome::Parent(Ok(parent)) => std::process::exit(parent.first_child_exit_code),
+            Outcome::Parent(Err(error)) | Outcome::Child(Err(error)) => {
+                return Err(error).context("failed to daemonize");
             }
-
-            daemon.start().context("failed to daemonize")?;
-        }
+            Outcome::Child(Ok(_)) => {}
+        },
     }
+
+    daemonize_cleanup(preserve_fds)
+}
+
+/// Retain the original process so callers can wait for daemon startup.
+#[cfg(not(windows))]
+pub fn daemonize_with_parent() -> daemonix::Outcome<()> {
+    use daemonix::Daemonize;
+    use std::env;
+    let mut daemon = Daemonize::new();
+
+    // Ensure the daemon runs with the same umask as the parent
+    daemon = daemon.umask(get_current_umask_bits());
+
+    if let Ok(path) = std::env::current_dir() {
+        daemon = daemon.working_directory(path);
+    }
+
+    if let Some(pidfile) = env::var_os("SCCACHE_PID_FILE") {
+        // Create a locked pidfile for the daemon
+        daemon = daemon.pid_file(pidfile);
+    }
+
+    daemon.execute()
+}
+
+#[cfg(not(windows))]
+fn get_current_umask_bits() -> u32 {
+    // umask() gets the current mask and sets a new one.
+    let mask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0));
+    // set it back
+    rustix::process::umask(mask);
+    mask.bits() as u32
+}
+
+/// Run after the final fork, before creating worker threads or async runtimes.
+#[cfg(not(windows))]
+pub fn daemonize_cleanup(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
+    use std::env;
+    use std::mem;
 
     close_inherited_fds(preserve_fds);
 
@@ -1933,12 +1969,6 @@ pub fn daemonize(preserve_fds: &[std::os::unix::io::RawFd]) -> Result<()> {
             };
         }
     }
-}
-
-/// This is a no-op on Windows.
-#[cfg(windows)]
-pub fn daemonize(_preserve_fds: &[std::os::windows::io::RawHandle]) -> Result<()> {
-    Ok(())
 }
 
 /// reqwest is built with `rustls-no-provider` so that aws-lc isn't compiled,
@@ -3752,7 +3782,7 @@ mod tests {
             if input.is_empty() {
                 break;
             }
-            output.extend(input.as_slice().escape_ascii());
+            output.extend(input.escape_ascii());
             let result = super::ascii_unescape_default(&output).unwrap();
             assert_eq!(input, result, "{output:?}");
             tested_cases += 1;

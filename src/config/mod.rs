@@ -14,7 +14,7 @@
 
 use crate::errors::*;
 use itertools::Itertools;
-use serde::{de, ser};
+use serde::{Deserialize, Serialize, de, ser};
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -42,6 +42,81 @@ const APP_NAME: &str = "sccache";
 const DIST_APP_NAME: &str = "sccache-dist-client";
 const TEN_GIGS: u64 = 10 * 1024 * 1024 * 1024;
 pub const INSECURE_DIST_CLIENT_TOKEN: &str = "dangerously_insecure_client";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "target", rename_all = "lowercase", deny_unknown_fields)]
+pub enum LogOutput {
+    File {
+        filter: String,
+        path: PathBuf,
+    },
+    Stderr {
+        filter: String,
+    },
+    Stdout {
+        filter: String,
+    },
+    Syslog {
+        filter: String,
+        name: Option<String>,
+    },
+}
+
+impl Default for LogOutput {
+    fn default() -> Self {
+        Self::Stdout {
+            filter: "info".into(),
+        }
+    }
+}
+
+#[cfg(feature = "dist-server")]
+impl<S> TryFrom<LogOutput> for Box<dyn tracing_subscriber::Layer<S> + Send + Sync + 'static>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    type Error = anyhow::Error;
+
+    fn try_from(output: LogOutput) -> std::result::Result<Self, Self::Error> {
+        use std::ffi::CString;
+        use syslog_tracing::{Facility, Options, Syslog};
+        use tracing_subscriber::{EnvFilter, Layer, fmt};
+
+        Ok(match output {
+            LogOutput::File { path, filter } => fmt::layer()
+                .with_writer(
+                    std::fs::File::options()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .with_context(|| format!("Error opening log file '{}'", path.display()))?,
+                )
+                .with_filter(EnvFilter::builder().parse(filter)?)
+                .boxed(),
+            LogOutput::Stderr { filter } => fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(EnvFilter::builder().parse(filter)?)
+                .boxed(),
+            LogOutput::Stdout { filter } => fmt::layer()
+                .with_writer(std::io::stdout)
+                .with_filter(EnvFilter::builder().parse(filter)?)
+                .boxed(),
+            LogOutput::Syslog { name, filter } => fmt::layer()
+                .with_writer(
+                    Syslog::new(
+                        CString::new(name.as_deref().unwrap_or("sccache-dist"))?,
+                        Options::default() | Options::LOG_PID,
+                        Facility::Daemon,
+                    )
+                    .ok_or_else(|| {
+                        anyhow!("Can only specify one log configuration for the 'syslog' target")
+                    })?,
+                )
+                .with_filter(EnvFilter::builder().parse(filter)?)
+                .boxed(),
+        })
+    }
+}
 
 // The loaders below take the collected vars, so that they and serde_env's parsing are compiled
 // once per config type rather than again for every caller's iterator type.
@@ -412,6 +487,7 @@ impl<'a> From<(Option<&'a str>, serde_env::Error)> for VarsError {
 
 pub mod defaults {
     use super::*;
+    use std::collections::HashMap;
 
     pub fn default_disk_cache_size() -> u64 {
         TEN_GIGS
@@ -436,5 +512,11 @@ pub mod defaults {
 
     pub fn default_true() -> bool {
         true
+    }
+
+    pub fn default_log_outputs() -> HashMap<String, LogOutput> {
+        [("default".into(), LogOutput::default())]
+            .into_iter()
+            .collect()
     }
 }

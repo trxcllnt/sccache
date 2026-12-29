@@ -37,6 +37,9 @@ impl ClientAuthCheck for EqCheck {
 
 impl EqCheck {
     pub fn new(s: String) -> Self {
+        if INSECURE_DIST_CLIENT_TOKEN == s {
+            tracing::warn!("Scheduler starting with DANGEROUSLY_INSECURE client authentication");
+        }
         Self { s }
     }
 }
@@ -365,6 +368,8 @@ impl ValidJWTCheck {
                 }
             }
 
+            tracing::trace!("Validated JWT: {valid_claims:?}");
+
             Ok(valid_claims)
         };
 
@@ -375,7 +380,9 @@ impl ValidJWTCheck {
         } else {
             self.keys
                 .values()
-                .try_for_each(|key| {
+                .enumerate()
+                .try_for_each(|(i, key)| {
+                    tracing::trace!("decode with key {i}");
                     if let Ok(claims) = decode(key) {
                         std::ops::ControlFlow::Break(claims)
                     } else {
@@ -399,11 +406,16 @@ pub async fn new_client_auth_check(client_auth: ClientAuth) -> Result<Box<dyn Cl
             jwks_url,
             claims,
             leeway,
-        }) => Box::new(
-            ValidJWTCheck::new(audience, issuer, jwks_url, claims, leeway)
+        }) => {
+            let jwt = ValidJWTCheck::new(audience, issuer, jwks_url, claims, leeway)
                 .await
-                .context("Failed to create a checker for valid JWTs")?,
-        ) as Box<dyn ClientAuthCheck>,
+                .context("Failed to create a checker for valid JWTs")?;
+            if !jwt.keys.is_empty() {
+                Box::new(jwt) as Box<dyn ClientAuthCheck>
+            } else {
+                Box::new(EqCheck::new(INSECURE_DIST_CLIENT_TOKEN.to_owned()))
+            }
+        }
         ClientAuth::ProxyToken {
             url,
             cache_secs,

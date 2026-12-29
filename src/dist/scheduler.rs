@@ -24,7 +24,7 @@ use crate::{
     errors::*,
 };
 use async_trait::async_trait;
-use futures::lock::Mutex;
+use futures::{FutureExt, lock::Mutex};
 use itertools::Itertools;
 use std::{
     collections::HashMap,
@@ -174,6 +174,7 @@ impl Scheduler {
         server: impl futures::Future<Output = Result<()>>,
         heartbeat_interval: Duration,
         shutdown_timeout: Duration,
+        on_ready: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         // Start celery
         let celery = async {
@@ -251,12 +252,40 @@ impl Scheduler {
 
         // Wait for axum shutdown
         let shutdown_server = async move { server.await.context("Axum server error") };
+        let shutdown_server = async move {
+            if let Err(err) = shutdown_server.await {
+                Some(Arc::new(err))
+            } else {
+                None
+            }
+        };
+        let shutdown_server = shutdown_server.shared();
+        let server_start_up = tokio::time::timeout(Duration::from_secs(1), shutdown_server.clone())
+            .await
+            .or_else(|_| Ok::<_, anyhow::Error>(None));
 
-        self.tasks.app().display_pretty().await;
+        if let Ok(None) = server_start_up {
+            self.tasks.app().display_pretty().await;
 
-        tracing::info!("Scheduler `{}` initialized", self.scheduler_id);
+            tracing::info!("Scheduler `{}` initialized", self.scheduler_id);
 
-        // Wait for celery and/or server shutdown
+            on_ready()?;
+        }
+
+        drop(server_start_up);
+
+        // Unwrap the shared server shutdown future
+        let shutdown_server = async move {
+            match shutdown_server.await {
+                None => Ok(()),
+                Some(err) => Err(match Arc::try_unwrap(err) {
+                    Ok(err) => err,
+                    Err(err) => anyhow!(err),
+                }),
+            }
+        };
+
+        // Wait for celery or server shutdown
         let shutdown_server = tokio::try_join!(shutdown_celery, shutdown_server);
 
         // Close the broker connection

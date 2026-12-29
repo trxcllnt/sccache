@@ -81,6 +81,8 @@ impl Tasks {
         job_time_limit: u32,
         message_broker: Option<MessageBroker>,
     ) -> Result<Arc<dyn SchedulerTasks>> {
+        tracing::trace!("Creating scheduler celery app");
+
         let default_queue = to_scheduler_queue(id);
         let scheduler_to_servers = scheduler_to_servers_queue();
         let server_to_schedulers = server_to_schedulers_queue();
@@ -97,6 +99,8 @@ impl Tasks {
             vec![default_queue, server_to_schedulers],
         )
         .await?;
+
+        tracing::trace!("Scheduler celery app created");
 
         this.set_job_time_limit(job_time_limit);
 

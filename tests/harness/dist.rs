@@ -1,23 +1,14 @@
+use crate::harness::sccache_debug_filters;
+
+use super::{
+    TC_CACHE_SIZE, TestDir, check_output,
+    client::{SccacheClient, sccache_client_cfg},
+    write_json_cfg,
+};
 use bytes::Buf;
 use fs_err as fs;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use itertools::Itertools;
-use std::{
-    collections::HashMap,
-    env,
-    io::{BufRead, Write},
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    str,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU16, AtomicU64, Ordering},
-    },
-    thread,
-    time::Duration,
-};
-
 use nix::{
     sys::{
         signal::Signal,
@@ -25,7 +16,6 @@ use nix::{
     },
     unistd::Pid,
 };
-
 use sccache::{
     config::{
         self, CacheType, ClientConfig, INSECURE_DIST_CLIENT_TOKEN,
@@ -39,14 +29,24 @@ use sccache::{
     dist::{SchedulerStatus, http::urls::scheduler_status as scheduler_status_url},
     errors::*,
 };
-
-use uuid::Uuid;
-
-use super::{
-    TC_CACHE_SIZE, TestDir, check_output,
-    client::{SccacheClient, sccache_client_cfg},
-    write_json_cfg,
+use std::{
+    collections::HashMap,
+    env,
+    io::{BufRead, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::{Command, Stdio},
+    str,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU16, AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
 };
+use tokio_util::codec::{FramedRead, LinesCodec};
+use uuid::Uuid;
 
 const CONTAINER_NAME_PREFIX: &str = "sccache_dist";
 const CONTAINER_EXTERNAL_PATH: &str = "/sccache/external";
@@ -56,7 +56,7 @@ const DIST_DOCKERFILE: &str = include_str!("Dockerfile.sccache-dist");
 const DIST_IMAGE_BWRAP_PATH: &str = "/usr/bin/bwrap";
 const MAX_STARTUP_WAIT: Duration = Duration::from_secs(30);
 
-static SCHEDULER_PORT: AtomicU16 = AtomicU16::new(10500);
+pub static SCHEDULER_PORT: AtomicU16 = AtomicU16::new(10500);
 static RABBITMQ_PORT: AtomicU16 = AtomicU16::new(5672);
 static REDIS_PORT: AtomicU16 = AtomicU16::new(6379);
 
@@ -64,7 +64,7 @@ pub fn sccache_dist_path() -> PathBuf {
     env!("CARGO_BIN_EXE_sccache-dist").into()
 }
 
-fn sccache_scheduler_cfg(message_broker: &MessageBroker) -> SchedulerConfig {
+pub fn sccache_scheduler_cfg(message_broker: &MessageBroker) -> SchedulerConfig {
     let scheduler_port = SCHEDULER_PORT.fetch_add(1, Ordering::SeqCst);
 
     SchedulerConfig {
@@ -86,6 +86,14 @@ fn sccache_scheduler_cfg(message_broker: &MessageBroker) -> SchedulerConfig {
             .into(),
         ]
         .into(),
+        log: [(
+            "default".into(),
+            config::LogOutput::Stdout {
+                filter: sccache_debug_filters(),
+            },
+        )]
+        .into_iter()
+        .collect(),
         ..Default::default()
     }
 }
@@ -127,12 +135,12 @@ fn sccache_server_cfg(message_broker: &MessageBroker) -> ServerConfig {
 
 static DIST_SYSTEM_GLOBALS: OnceLock<Mutex<Option<Arc<DistSystemGlobals>>>> = OnceLock::new();
 
-struct DistSystemGlobals {
+pub struct DistSystemGlobals {
     dropped_handles_count: AtomicU64,
     message_brokers: Mutex<Vec<DistHandle>>,
     teardown_failures: Mutex<HashMap<(u64, String), std::process::Output>>,
     teardown_successes: Mutex<HashMap<(u64, String), std::process::Output>>,
-    started: futures::future::Shared<tokio::time::Sleep>,
+    started: futures::future::Shared<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl DistSystemGlobals {
@@ -185,7 +193,7 @@ impl DistSystemGlobals {
             .unwrap()
     }
 
-    fn get() -> Arc<Self> {
+    pub fn get() -> Arc<Self> {
         let mut maybe = DistSystemGlobals::inst();
         if let Some(inst) = maybe.as_ref() {
             Arc::clone(inst)
@@ -197,19 +205,27 @@ impl DistSystemGlobals {
     }
 
     fn new() -> Arc<Self> {
+        let (rabbitmq, rabbitmq_started) =
+            Self::add_message_broker("rabbitmq", "Time to start RabbitMQ:");
+        let (redis, redis_started) =
+            Self::add_message_broker("redis", "Ready to accept connections");
         Arc::new(Self {
             dropped_handles_count: AtomicU64::new(0),
-            message_brokers: Mutex::new(vec![
-                Self::add_message_broker("rabbitmq"),
-                Self::add_message_broker("redis"),
-            ]),
+            message_brokers: Mutex::new(vec![rabbitmq, redis]),
             teardown_failures: Mutex::new(HashMap::new()),
             teardown_successes: Mutex::new(HashMap::new()),
-            started: tokio::time::sleep(Duration::from_secs(10)).shared(),
+            started: async {
+                futures::future::join(rabbitmq_started, redis_started).await;
+            }
+            .boxed()
+            .shared(),
         })
     }
 
-    fn add_message_broker(message_broker: &str) -> DistHandle {
+    fn add_message_broker(
+        message_broker: &str,
+        success_string: &str,
+    ) -> (DistHandle, impl Future<Output = ()>) {
         let container_name = name_with_uuid(message_broker);
         let message_broker = DistMessageBroker::new(message_broker);
 
@@ -231,13 +247,49 @@ impl DistSystemGlobals {
             .and_then(check_output)
             .expect("docker run success");
 
-        DistHandle::MessageBroker(MessageBrokerHandle {
-            broker: message_broker,
-            handle: ResourceHandle::Container {
-                id: container_name.clone(),
-                cid: container_name,
+        let mut logs = tokio::process::Command::new("docker")
+            .args(["logs", "-f", &container_name])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("read docker logs");
+
+        let stdout = logs.stdout.take();
+        let stdout = async move {
+            if let Some(stdout) = stdout {
+                let mut lines = FramedRead::new(stdout, LinesCodec::new());
+                while let Some(line) = lines.try_next().await? {
+                    if line.contains(success_string) {
+                        println!("success: {line}");
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let status = async move { logs.wait().await.context("failed to wait for logs") };
+
+        (
+            DistHandle::MessageBroker(MessageBrokerHandle {
+                broker: message_broker,
+                handle: ResourceHandle::Container {
+                    id: container_name.clone(),
+                    cid: container_name,
+                },
+            }),
+            async move {
+                if let Err(err) = tokio::select! {
+                    biased;
+                    res = status => res.map(|_| ()),
+                    res = stdout => res,
+                } {
+                    eprintln!("failure: {err:?}");
+                }
             },
-        })
+        )
     }
 
     pub fn rabbitmq(&self) -> Option<DistMessageBroker> {
@@ -286,7 +338,7 @@ impl DistSystemGlobals {
             .insert((idx, id.to_owned()), output.clone());
     }
 
-    fn destroy(self: &Arc<Self>) {
+    pub fn destroy(self: &Arc<Self>) {
         let refcount = Arc::strong_count(self).saturating_sub(1);
         // If the only reference to DistSystemGlobals is the OnceLock,
         // destroy DistSystemGlobals and replace the `Some` with `None`
@@ -297,7 +349,9 @@ impl DistSystemGlobals {
                 .drain(..)
                 .for_each(|component| {
                     if let DistHandle::MessageBroker(broker) = component {
-                        broker.handle.destroy(self, false);
+                        broker.handle.destroy(
+                            self, false, // env::var("SCCACHE_DEBUG").is_ok()
+                        );
                     }
                 });
 
@@ -801,8 +855,14 @@ impl DistSystemBuilder {
     pub async fn build(&mut self) -> Result<DistSystem> {
         self.globals.started.clone().await;
         let name = &self.dist_system_name;
-        let mut system = DistSystem::new(name);
-        let message_broker = self.message_broker.as_ref().expect("Message broker exists");
+        let mut system = DistSystem::new(
+            name,
+            self.message_broker
+                .as_ref()
+                .expect("Message broker exists")
+                .config
+                .clone(),
+        );
 
         fn storage_cfg(redis: &DistMessageBroker) -> sccache::config::Caches {
             vec![config::cache::Redis::from_url(redis.addr().to_url()).into()].into()
@@ -811,7 +871,7 @@ impl DistSystemBuilder {
         for i in 0..self.scheduler_count {
             let mut cfg = SchedulerConfig {
                 id: format!("{name}_scheduler_{i}"),
-                ..system.scheduler_cfg(&message_broker.config)
+                ..system.scheduler_cfg()
             };
             if let Some(job_time_limit) = self.job_time_limit {
                 cfg.job_time_limit_secs = job_time_limit;
@@ -828,7 +888,7 @@ impl DistSystemBuilder {
         for i in 0..self.server_count {
             let mut cfg = ServerConfig {
                 id: format!("{name}_server_{i}"),
-                ..system.server_cfg(&message_broker.config)
+                ..system.server_cfg()
             };
             if let Some(redis) = self.server_jobs_redis_storage.as_ref() {
                 cfg.jobs = storage_cfg(redis);
@@ -852,11 +912,19 @@ impl Drop for DistSystemBuilder {
 pub struct DistSystem {
     name: String,
     handles: Vec<DistHandle>,
+    globals: Arc<DistSystemGlobals>,
     root_dir: PathBuf,
     data_dir: PathBuf,
     dist_dir: TestDir,
     test_dir: TestDir,
+    message_broker: MessageBroker,
     sccache_dist: PathBuf,
+}
+
+impl Drop for DistSystem {
+    fn drop(&mut self) {
+        self.globals.destroy();
+    }
 }
 
 impl DistSystem {
@@ -864,7 +932,7 @@ impl DistSystem {
         DistSystemBuilder::new()
     }
 
-    fn new(name: &str) -> Self {
+    fn new(name: &str, message_broker: MessageBroker) -> Self {
         let root_dir = std::env::temp_dir().join("sccache_dist").join(name);
         let data_dir = root_dir.join("data");
         fs::create_dir_all(&data_dir).unwrap();
@@ -875,12 +943,18 @@ impl DistSystem {
         Self {
             name: name.to_owned(),
             handles: vec![],
+            globals: DistSystemGlobals::get(),
             root_dir,
             data_dir,
             dist_dir,
             test_dir,
+            message_broker,
             sccache_dist: sccache_dist_path(),
         }
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_str()
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -915,8 +989,8 @@ impl DistSystem {
         )
     }
 
-    pub fn scheduler_cfg(&self, message_broker: &MessageBroker) -> SchedulerConfig {
-        sccache_scheduler_cfg(message_broker)
+    pub fn scheduler_cfg(&self) -> SchedulerConfig {
+        sccache_scheduler_cfg(&self.message_broker)
     }
 
     pub async fn add_scheduler(&mut self, scheduler_cfg: SchedulerConfig) -> Result<&mut Self> {
@@ -951,21 +1025,7 @@ impl DistSystem {
             .arg("run")
             .args(["--name", scheduler.name()])
             .args(["-e", "SCCACHE_NO_DAEMON=1"])
-            .args([
-                "-e",
-                &format!(
-                    "SCCACHE_LOG={}",
-                    (
-                        // Prefer sccache=trace if SCCACHE_DEBUG=1
-                        env::var("SCCACHE_DEBUG").and(Ok(
-                            "celery=info,sccache=trace,tower_http=debug,axum::rejection=trace"
-                        ))
-                    )
-                    .or(env::var("SCCACHE_SERVER_LOG").as_deref())
-                    .or(env::var("SCCACHE_LOG").as_deref())
-                    .unwrap_or("celery=info,sccache=debug,tower_http=debug,axum::rejection=trace") // default to debug
-                ),
-            ])
+            .args(["-e", &format!("SCCACHE_LOG={}", sccache_debug_filters())])
             .args(["-e", &format!("SCCACHE_DIST_DEPLOYMENT_NAME={}", self.name)])
             .args(["-e", "RUST_BACKTRACE=1"])
             .args(["--network", "host"])
@@ -1001,7 +1061,7 @@ impl DistSystem {
 
         self.handles.push(DistHandle::Scheduler(scheduler));
 
-        let scheduler = self.schedulers().into_iter().last().unwrap();
+        let scheduler = self.schedulers().last().unwrap();
 
         tokio::time::timeout(MAX_STARTUP_WAIT, async {
             loop {
@@ -1023,8 +1083,8 @@ impl DistSystem {
         Ok(self)
     }
 
-    pub fn server_cfg(&self, message_broker: &MessageBroker) -> ServerConfig {
-        sccache_server_cfg(message_broker)
+    pub fn server_cfg(&self) -> ServerConfig {
+        sccache_server_cfg(&self.message_broker)
     }
 
     pub async fn add_server(&mut self, server_cfg: ServerConfig) -> Result<&mut Self> {
@@ -1055,19 +1115,7 @@ impl DistSystem {
             .arg("--privileged")
             .args(["--name", server.name()])
             .args(["-e", "SCCACHE_NO_DAEMON=1"])
-            .args([
-                "-e",
-                &format!(
-                    "SCCACHE_LOG={}",
-                    (
-                        // Prefer sccache=trace if SCCACHE_DEBUG=1
-                        env::var("SCCACHE_DEBUG").and(Ok("celery=info,sccache=trace"))
-                    )
-                    .or(env::var("SCCACHE_SERVER_LOG").as_deref())
-                    .or(env::var("SCCACHE_LOG").as_deref())
-                    .unwrap_or("celery=info,sccache=debug") // default to debug
-                ),
-            ])
+            .args(["-e", &format!("SCCACHE_LOG={}", sccache_debug_filters())])
             .args(["-e", &format!("SCCACHE_DIST_DEPLOYMENT_NAME={}", self.name)])
             .args(["-e", "RUST_BACKTRACE=1"])
             .args(["--network", "host"])
@@ -1103,13 +1151,13 @@ impl DistSystem {
 
         self.handles.push(DistHandle::Server(server));
 
-        self.wait_server_ready(self.servers().into_iter().last().unwrap())
+        self.wait_server_ready(self.servers().last().unwrap())
             .await?;
 
         Ok(self)
     }
 
-    fn schedulers(&self) -> impl IntoIterator<Item = &SchedulerHandle> {
+    fn schedulers(&self) -> impl Iterator<Item = &SchedulerHandle> {
         self.handles.iter().filter_map(|component| {
             if let DistHandle::Scheduler(handle) = component {
                 Some(handle)
@@ -1119,7 +1167,7 @@ impl DistSystem {
         })
     }
 
-    fn servers(&self) -> impl IntoIterator<Item = &ServerHandle> {
+    fn servers(&self) -> impl Iterator<Item = &ServerHandle> {
         self.handles.iter().filter_map(|component| {
             if let DistHandle::Server(handle) = component {
                 Some(handle)
@@ -1131,14 +1179,12 @@ impl DistSystem {
 
     pub fn scheduler(&self, scheduler_index: usize) -> Result<&SchedulerHandle> {
         self.schedulers()
-            .into_iter()
             .nth(scheduler_index)
             .ok_or_else(|| anyhow!("Scheduler {scheduler_index} doesn't exist"))
     }
 
     pub fn server(&self, server_index: usize) -> Result<&ServerHandle> {
         self.servers()
-            .into_iter()
             .nth(server_index)
             .ok_or_else(|| anyhow!("Server {server_index} doesn't exist"))
     }

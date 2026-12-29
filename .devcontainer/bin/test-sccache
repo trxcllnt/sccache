@@ -4,7 +4,12 @@
 cd "$( cd "$( dirname "$(realpath -m "${BASH_SOURCE[0]}")" )" && pwd )/../.."
 cd "${SCCACHE_REPO:-$(pwd)}"
 
+readarray -t old_containers < <(docker ps -aq --filter "name=sccache_dist_*")
+
 sudo pkill -9 sccache || true
+if test "${#old_containers[*]}" -gt 0; then
+    docker rm -f "${old_containers[@]}" 2>/dev/null || true;
+fi
 
 mkdir -p /tmp/sccache
 sudo rm -rf /tmp/sccache_*.txt /tmp/sccache/* /tmp/sccache_system_test* /tmp/sccache_dist/*/{dist,test}*

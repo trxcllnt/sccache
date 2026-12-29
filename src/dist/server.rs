@@ -257,16 +257,8 @@ impl Server {
         heartbeat_interval: Duration,
         shutdown_timeout: Duration,
         health_check_bind_addr: Option<SocketAddr>,
+        on_ready: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        self.tasks.app().display_pretty().await;
-
-        tracing::info!(
-            "Server `{}` initialized to run {} parallel build job(s) and prefetch up to {} job(s) in the background",
-            self.server_id,
-            self.occupancy,
-            self.pre_fetch,
-        );
-
         // Start celery
         let celery = async {
             let res = self
@@ -321,6 +313,17 @@ impl Server {
                 }
             }
         });
+
+        self.tasks.app().display_pretty().await;
+
+        tracing::info!(
+            "Server `{}` initialized to run {} parallel build job(s) and prefetch up to {} job(s) in the background",
+            self.server_id,
+            self.occupancy,
+            self.pre_fetch,
+        );
+
+        on_ready()?;
 
         // tokio::select! deterministically polls its futures in order, so
         // register celery first and sigint second so this sigint handler

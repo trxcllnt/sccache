@@ -1,3 +1,5 @@
+use crate::harness::sccache_debug_filters;
+
 use super::{
     TC_CACHE_SIZE, TestDir, cargo_bin, prune_command, sccache_bin, sccache_debug, write_json_cfg,
 };
@@ -108,12 +110,7 @@ impl SccacheClient {
         if sccache_debug() {
             envvars.extend_from_slice(&[
                 // Allow overriding log level
-                (
-                    "SCCACHE_SERVER_LOG".into(),
-                    env::var_os("SCCACHE_SERVER_LOG")
-                        .or(env::var_os("SCCACHE_LOG"))
-                        .unwrap_or("sccache=trace".into()),
-                ),
+                ("SCCACHE_SERVER_LOG".into(), sccache_debug_filters().into()),
                 // Allow overriding log output path
                 (
                     "SCCACHE_ERROR_LOG".into(),
