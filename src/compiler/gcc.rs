@@ -342,6 +342,7 @@ ArgData! { pub
     Language(OsString),
     SplitDwarf,
     ProfileGenerate,
+    ProfileGenerateWithPath(OsString),
     ClangProfileUse(PathBuf),
     TestCoverage,
     Coverage,
@@ -581,7 +582,7 @@ pub fn parse_arguments(
                     OsString::from(arg.flag_str().expect("Compilation flag expected"));
             }
             Some(EnableModules) => cxx20_modules = true,
-            Some(ProfileGenerate) => profile_generate = true,
+            Some(ProfileGenerate | ProfileGenerateWithPath(_)) => profile_generate = true,
             Some(ClangProfileUse(path)) => {
                 let path = clang::resolve_profile_use_path(path, cwd);
                 extra_dist_files.push(path.clone());
@@ -715,6 +716,7 @@ pub fn parse_arguments(
             | Some(ModuleOnlyFlag)
             | Some(PedanticFlag)
             | Some(ProfileGenerate)
+            | Some(ProfileGenerateWithPath(_))
             | Some(ClangProfileUse(_))
             | Some(TestCoverage)
             | Some(Coverage)
@@ -897,6 +899,7 @@ pub fn parse_arguments(
             | Some(PedanticFlag)
             | Some(Standard(_))
             | Some(ProfileGenerate)
+            | Some(ProfileGenerateWithPath(_))
             | Some(ClangProfileUse(_))
             | Some(TestCoverage)
             | Some(Coverage)
