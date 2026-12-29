@@ -730,8 +730,11 @@ pub fn parse_arguments(
             Some(UnhashedFlag) | Some(Unhashed(_)) => &mut unhashed_args,
             Some(Arch(_)) => &mut arch_args,
             Some(ExtraHashFile(path)) => {
-                extra_dist_files.push(cwd.join(path));
-                extra_hash_files.push(cwd.join(path));
+                // clang < 20 accepts and ignores bare -fauto-profile and -fprofile-sample-use.
+                if !path.as_os_str().is_empty() {
+                    extra_dist_files.push(cwd.join(path));
+                    extra_hash_files.push(cwd.join(path));
+                }
                 &mut common_args
             }
             Some(ExtraHashFileClangModuleFile(val)) => {
@@ -936,8 +939,10 @@ pub fn parse_arguments(
             Some(Arch(_)) => &mut arch_args,
             Some(UnhashedFlag) | Some(Unhashed(_)) => &mut unhashed_args,
             Some(ExtraHashFile(path)) => {
-                extra_dist_files.push(cwd.join(path));
-                extra_hash_files.push(cwd.join(path));
+                if !path.as_os_str().is_empty() {
+                    extra_dist_files.push(cwd.join(path));
+                    extra_hash_files.push(cwd.join(path));
+                }
                 &mut common_args
             }
             Some(ExtraHashFileClangModuleFile(val)) => {
