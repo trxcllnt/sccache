@@ -287,3 +287,51 @@ fn test_clap_output_and_exit_codes() {
         .stdout("")
         .stderr(predicate::str::contains("--no-such-option"));
 }
+
+#[cfg(unix)]
+fn command_with_server_conn_failure() -> Result<(tempfile::TempDir, std::process::Command)> {
+    let tempdir = tempfile::tempdir()?;
+    let config = tempdir.path().join("config");
+    std::fs::write(&config, "")?;
+    let client = SccacheClient::new_no_cfg();
+
+    let mut command = client.cmd();
+    command
+        .args(["rustc", "--version"])
+        .current_dir(tempdir.path())
+        .env("SCCACHE_CONF", config)
+        .env("SCCACHE_DIR", tempdir.path().join("cache"))
+        .env_remove("SCCACHE_IGNORE_SERVER_IO_ERROR")
+        // Force a connection to fail with an overlong unix domain socket path.
+        .env("SCCACHE_SERVER_UDS", "x".repeat(4096));
+
+    Ok((tempdir, command))
+}
+
+#[cfg(unix)]
+#[test]
+fn test_server_conn_failure_falls_back() -> Result<()> {
+    let (_tempdir, mut command) = command_with_server_conn_failure()?;
+
+    command
+        .env("SCCACHE_IGNORE_SERVER_IO_ERROR", "1")
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("rustc "))
+        .stderr(predicate::str::contains("compiling locally instead"));
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_server_conn_failure_errors() -> Result<()> {
+    let (_tempdir, mut command) = command_with_server_conn_failure()?;
+
+    command
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("sccache: error"));
+
+    Ok(())
+}
