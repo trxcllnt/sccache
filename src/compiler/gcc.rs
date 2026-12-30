@@ -366,6 +366,10 @@ ArgData! { pub
     // arg parsing.
     IntegratedAs,
     NoIntegratedAs,
+    // Only valid for clang. lld names the index after its own PID, so the path
+    // stays out of the hash; the index records a hash of every module it
+    // imports from, so its content pins them.
+    ThinLtoIndex(PathBuf),
 }
 
 use self::ArgData::*;
@@ -537,6 +541,7 @@ pub fn parse_arguments(
     let mut xclangs: Vec<OsString> = vec![];
     let mut color_mode = ColorMode::Auto;
     let mut serialize_diagnostics = None;
+    let mut thinlto_index = false;
     let dont_cache_multiarch = env::var("SCCACHE_CACHE_MULTIARCH").is_err();
 
     // Custom iterator to expand `@` arguments which stand for reading a file
@@ -656,6 +661,7 @@ pub fn parse_arguments(
             Some(SerializeDiagnostics(path)) => {
                 serialize_diagnostics = Some(path.clone());
             }
+            Some(ThinLtoIndex(_)) => thinlto_index = true,
             Some(ExtraHashFile(_))
             | Some(PedanticFlag)
             | Some(Standard(_))
@@ -738,6 +744,12 @@ pub fn parse_arguments(
                     extra_hash_files.push(cwd.join(path));
                 }
                 &mut common_args
+            }
+            Some(ThinLtoIndex(path)) => {
+                if !path.as_os_str().is_empty() {
+                    extra_hash_files.push(cwd.join(path));
+                }
+                &mut unhashed_args
             }
             Some(ExtraHashFileClangModuleFile(val)) => {
                 let path = cwd.join(module_file_path(val));
@@ -911,6 +923,7 @@ pub fn parse_arguments(
             | Some(XClang(_))
             | Some(IntegratedAs)
             | Some(NoIntegratedAs)
+            | Some(ThinLtoIndex(_))
             | Some(TooHard(_)) => cannot_cache!(
                 arg.flag_str()
                     .unwrap_or("Can't handle complex arguments through clang",)
@@ -1005,7 +1018,18 @@ pub fn parse_arguments(
         // We can't cache compilation without an input.
         None => cannot_cache!("no input file"),
     };
-
+    let language = match (language, thinlto_index) {
+        (None, true)
+            if matches!(
+                Path::new(&input).extension().and_then(OsStr::to_str),
+                Some("o" | "obj" | "bc" | "ll")
+            ) =>
+        {
+            Some(Language::LlvmIr)
+        }
+        (Some(Language::LlvmIr), true) | (_, false) => language,
+        (_, true) => cannot_cache!("-fthinlto-index with a non-IR input"),
+    };
     let language = match language {
         None => {
             let mut lang = Language::from_file_name(Path::new(&input));
@@ -1641,19 +1665,22 @@ pub fn generate_compile_commands(
     //    output is parsed by tools like CMake and must reflect the local toolchain
     // 2. ClangCUDA cannot be dist-compiled because Clang has separate host and
     //    device preprocessor outputs and cannot compile preprocessed CUDA files.
-    let dist_command = if has_verbose_flag || parsed_args.language == Language::Cuda {
-        None
-    } else {
-        (|| {
-            use crate::util::path_to_str;
-            Some(dist::CompileCommand {
-                arguments: dist::osstrings_to_strings(&arguments)?,
-                cwd: path_to_str(cwd).ok().map(Into::into)?,
-                env_vars: dist::osstring_tuples_to_strings(env_vars)?,
-                executable: path_to_str(executable).ok().map(Into::into)?,
-            })
-        })()
-    };
+    // 3. A ThinLTO backend reads the modules it imports from by the paths in
+    //    its index, and those are not shipped.
+    let dist_command =
+        if has_verbose_flag || matches!(parsed_args.language, Language::Cuda | Language::LlvmIr) {
+            None
+        } else {
+            (|| {
+                use crate::util::path_to_str;
+                Some(dist::CompileCommand {
+                    arguments: dist::osstrings_to_strings(&arguments)?,
+                    cwd: path_to_str(cwd).ok().map(Into::into)?,
+                    env_vars: dist::osstring_tuples_to_strings(env_vars)?,
+                    executable: path_to_str(executable).ok().map(Into::into)?,
+                })
+            })()
+        };
 
     let command = SingleCompileCommand {
         arguments,
@@ -3292,6 +3319,37 @@ mod test {
                 .is_some()
             );
         });
+    }
+
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_compile_llvm_ir_is_not_distributed() {
+        let f = TestFixture::new();
+        let dist_command = |args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            let parsed_args = match parse_arguments(
+                &args,
+                ".".as_ref(),
+                (&ARGS[..], &clang::ARGS[..]),
+                false,
+                CCompilerKind::Clang,
+            ) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {:?}", o),
+            };
+            generate_compile_commands(
+                &f.bins[0],
+                &parsed_args,
+                f.tempdir.path(),
+                &[],
+                CCompilerKind::Clang,
+            )
+            .unwrap()
+            .1
+        };
+        assert!(dist_command(&["-c", "foo.c", "-o", "foo.o"]).is_some());
+        assert!(dist_command(&["-c", "a.o", "-fthinlto-index=a.bc", "-o", "a.native.o"]).is_none());
+        assert!(dist_command(&["-c", "-x", "ir", "a.bc", "-o", "a.o"]).is_none());
     }
 
     #[test]

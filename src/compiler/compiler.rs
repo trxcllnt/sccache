@@ -285,7 +285,7 @@ pub enum CompilerKind {
 // Used for tests
 // Need to be consistent with `Language`
 #[allow(dead_code)]
-const EXPECTED_LANGUAGE_COUNT: usize = 21;
+const EXPECTED_LANGUAGE_COUNT: usize = 22;
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub enum Language {
@@ -312,6 +312,7 @@ pub enum Language {
     Rust,
     Hip,
     CxxModule,
+    LlvmIr,
 }
 
 impl Language {
@@ -369,6 +370,7 @@ impl Language {
             Language::Rust => "rust",
             Language::Hip => "hip",
             Language::CxxModule => "c++-module",
+            Language::LlvmIr => "llvm-ir",
         }
     }
 
@@ -406,16 +408,20 @@ impl Language {
                 "objective-c++" => Some(Language::ObjectiveCxx),
                 "objective-c++-header" => Some(Language::ObjectiveCxxHeader),
                 "objective-c++-cpp-output" => Some(Language::ObjectiveCxxPreprocessed),
-                "cuda" => match kind {
-                    CompilerKind::C(CCompilerKind::Clang) => Some(Language::Cuda),
-                    _ => None, // Let the compiler decide
-                },
-                "cu" => match kind {
-                    CompilerKind::C(CCompilerKind::Clang)
-                    | CompilerKind::C(CCompilerKind::Nvcc) => Some(Language::Cuda),
-                    _ => None, // Let the compiler decide
-                },
+                "cuda" if matches!(kind, CompilerKind::C(CCompilerKind::Clang)) => {
+                    Some(Language::Cuda)
+                }
+                "cu" if matches!(
+                    kind,
+                    CompilerKind::C(CCompilerKind::Clang | CCompilerKind::Nvcc)
+                ) =>
+                {
+                    Some(Language::Cuda)
+                }
                 "hip" => Some(Language::Hip),
+                "ir" if matches!(kind, CompilerKind::C(CCompilerKind::Clang)) => {
+                    Some(Language::LlvmIr)
+                }
                 _ => None, // Let the compiler decide
             },
         }
@@ -464,6 +470,7 @@ impl Language {
                 Language::Rust => None, // Let the compiler decide
                 Language::Hip => Some("hip"),
                 Language::GenericHeader => None, // Let the compiler decide
+                Language::LlvmIr => Some("ir"),
             },
         }
     }
@@ -480,6 +487,7 @@ impl Language {
                 | Language::Ptx
                 | Language::Cubin
                 | Language::Rust
+                | Language::LlvmIr
         )
     }
 
@@ -530,6 +538,7 @@ impl CompilerKind {
             Language::Cubin => "CUBIN",
             Language::Rust => "Rust",
             Language::Hip => "HIP",
+            Language::LlvmIr => "LLVM IR",
         }
         .to_string()
     }
@@ -3039,6 +3048,7 @@ mod test {
             Language::Cubin,
             Language::Rust,
             Language::Hip,
+            Language::LlvmIr,
         ];
 
         assert_eq!(

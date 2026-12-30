@@ -582,19 +582,6 @@ impl CCompilerImpl for Nvcc {
                         .push(parsed_args.compilation_flag.clone());
                 }
 
-                // Canonicalize here so the absolute path to the input is in the
-                // preprocessor output instead of paths relative to `cwd`.
-                //
-                // Since cicc's input is the post-processed source run through cudafe++'s
-                // transforms, its cache key is sensitive to the preprocessor output. The
-                // preprocessor embeds the name of the input file in comments, so without
-                // canonicalizing here, cicc will get cache misses on otherwise identical
-                // inputs that should produce cache hits.
-                let input = cwd.join(&parsed_args.input);
-                if input.exists() {
-                    parsed_args.input = dunce::canonicalize(&input).unwrap_or(input);
-                }
-
                 // Use the object dir as the `out_dir` if the compile flags include `-c` and `-objtemp`
                 if matches!(compile_flag, NvccCompileFlag::Device)
                     && parsed_args

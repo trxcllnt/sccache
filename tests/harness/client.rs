@@ -204,6 +204,12 @@ impl SccacheClient {
         cmd
     }
 
+    pub fn dtlto(&self, jobs: &Path) -> Command {
+        let mut cmd = self.cmd();
+        cmd.arg("--dtlto").arg(jobs);
+        cmd
+    }
+
     pub fn info(&self) -> sccache::errors::Result<ServerInfo> {
         self.cmd()
             .args(["--show-stats", "--stats-format=json"])

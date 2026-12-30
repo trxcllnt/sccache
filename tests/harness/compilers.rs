@@ -235,6 +235,49 @@ pub fn find_hip_compiler() -> Option<Compiler> {
     None
 }
 
+/// clang and an ld.lld of the same LLVM release that can hand ThinLTO backend
+/// jobs to a distributor. The clang is
+/// `$DTLTO_CLANG_PATH/clang` if that is set, so the `clang` on PATH, which the
+/// other tests use, can stay as it is; otherwise the `clang` on PATH.
+pub fn find_dtlto_toolchain() -> Option<(PathBuf, PathBuf)> {
+    if let Some(dir) = env::var_os("DTLTO_CLANG_PATH") {
+        let clang = Path::new(&dir).join("clang");
+        if let Some((clang, lld)) = probe_dtlto_toolchain(&clang) {
+            return Some((clang, lld));
+        }
+        eprintln!(
+            "DTLTO_CLANG_PATH is set, but {} has no matching DTLTO-capable ld.lld",
+            clang.display()
+        );
+    }
+
+    probe_dtlto_toolchain(find_compiler("clang")?.exe.as_ref())
+}
+
+fn probe_dtlto_toolchain(clang: &Path) -> Option<(PathBuf, PathBuf)> {
+    let stdout = |exe: &Path, arg: &str| -> Option<String> {
+        let output = std::process::Command::new(exe).arg(arg).output().ok()?;
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let version_after = |text: &str, marker: &str| -> Option<String> {
+        let (_, rest) = text.split_once(marker)?;
+        Some(rest.split_whitespace().next()?.to_owned())
+    };
+    let lld = PathBuf::from(stdout(clang, "-print-prog-name=ld.lld")?.trim());
+    if !stdout(&lld, "--help")?.contains("--thinlto-distributor=") {
+        return None;
+    }
+    let clang_version = stdout(clang, "--version")?;
+    // Apple clang numbers its releases differently from LLVM.
+    if clang_version.starts_with("Apple")
+        || version_after(&clang_version, "clang version ")
+            != version_after(&stdout(&lld, "--version")?, "LLD ")
+    {
+        return None;
+    }
+    Some((clang.to_owned(), lld))
+}
+
 pub fn adv_key_kind(lang: &str, compiler: &str) -> String {
     let language = lang.to_owned();
     match compiler {

@@ -319,7 +319,7 @@ int main(int argc, char** argv) {{
             // The source file itself expands __TIME__, so this is known
             // without running the preprocessor.
             preprocessed: None,
-            ..AdditionalStats::not_cacheable()
+            ..AdditionalStats::not_cacheable(lang)
         })?;
 
         // Wait 2s and compile again to ensure deps cache miss
@@ -329,7 +329,7 @@ int main(int argc, char** argv) {{
             // The source file itself expands __TIME__, so this is known
             // without running the preprocessor.
             preprocessed: None,
-            ..AdditionalStats::not_cacheable()
+            ..AdditionalStats::not_cacheable(lang)
         })?;
 
         // Assert the number of deps cache entries is still 0
@@ -369,7 +369,7 @@ void a() { printf("time: %s", __TIME__); }
         );
 
         // Compile and populate deps and objs cache entries
-        compile_and_verify(AdditionalStats::not_cacheable())?;
+        compile_and_verify(AdditionalStats::not_cacheable(lang))?;
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 0
@@ -378,7 +378,7 @@ void a() { printf("time: %s", __TIME__); }
         // Wait 2s and compile again to ensure deps cache miss
         std::thread::sleep(std::time::Duration::from_secs(2));
 
-        compile_and_verify(AdditionalStats::not_cacheable())?;
+        compile_and_verify(AdditionalStats::not_cacheable(lang))?;
 
         entries_b = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 0
@@ -409,7 +409,7 @@ void b() { printf("time: %s", __TIME__); }
         );
 
         // Compile and populate deps and objs cache entries
-        compile_and_verify(AdditionalStats::not_cacheable())?;
+        compile_and_verify(AdditionalStats::not_cacheable(lang))?;
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 0
@@ -418,7 +418,7 @@ void b() { printf("time: %s", __TIME__); }
         // Wait 2s and compile again to ensure deps cache miss
         std::thread::sleep(std::time::Duration::from_secs(2));
 
-        compile_and_verify(AdditionalStats::not_cacheable())?;
+        compile_and_verify(AdditionalStats::not_cacheable(lang))?;
 
         entries_b = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 0

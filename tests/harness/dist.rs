@@ -60,8 +60,8 @@ pub static SCHEDULER_PORT: AtomicU16 = AtomicU16::new(10500);
 static RABBITMQ_PORT: AtomicU16 = AtomicU16::new(5672);
 static REDIS_PORT: AtomicU16 = AtomicU16::new(6379);
 
-pub fn sccache_dist_path() -> PathBuf {
-    env!("CARGO_BIN_EXE_sccache-dist").into()
+pub fn sccache_dist_path() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_sccache-dist"))
 }
 
 pub fn sccache_scheduler_cfg(message_broker: &MessageBroker) -> SchedulerConfig {
@@ -918,7 +918,6 @@ pub struct DistSystem {
     dist_dir: TestDir,
     test_dir: TestDir,
     message_broker: MessageBroker,
-    sccache_dist: PathBuf,
 }
 
 impl Drop for DistSystem {
@@ -949,7 +948,6 @@ impl DistSystem {
             dist_dir,
             test_dir,
             message_broker,
-            sccache_dist: sccache_dist_path(),
         }
     }
 
@@ -1032,10 +1030,7 @@ impl DistSystem {
             .args(["--restart", "always"])
             .args([
                 "-v",
-                &format!(
-                    "{exe}:/sccache-dist:z",
-                    exe = self.sccache_dist.as_path().display()
-                ),
+                &format!("{exe}:/sccache-dist:z", exe = sccache_dist_path().display()),
             ])
             .args([
                 "-v",
@@ -1122,10 +1117,7 @@ impl DistSystem {
             .args(["--restart", "always"])
             .args([
                 "-v",
-                &format!(
-                    "{exe}:/sccache-dist:z",
-                    exe = self.sccache_dist.as_path().display()
-                ),
+                &format!("{exe}:/sccache-dist:z", exe = sccache_dist_path().display()),
             ])
             .args([
                 "-v",

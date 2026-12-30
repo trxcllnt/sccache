@@ -37,6 +37,7 @@ mod commands;
 pub mod compiler;
 pub mod config;
 pub mod dist;
+mod dtlto;
 mod jobserver;
 pub mod lru_disk_cache;
 pub mod mock_command;

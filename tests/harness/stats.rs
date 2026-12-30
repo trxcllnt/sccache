@@ -54,8 +54,8 @@ impl AdditionalStats {
     /// then misses the object cache too.
     pub fn miss(kind: CCompilerKind, lang: Language) -> Self {
         Self {
-            hashed: Some(2),
-            preprocessed: Some(1),
+            hashed: Some(1 + lang.needs_c_preprocessing() as u64),
+            preprocessed: lang.needs_c_preprocessing().then_some(1),
             compilations: Some(1),
             cache_writes: Some(1),
             compile_requests: Some(1),
@@ -67,10 +67,10 @@ impl AdditionalStats {
 
     /// A compile whose output can't be cached, e.g. because it expands
     /// `__TIME__`.
-    pub fn not_cacheable() -> Self {
+    pub fn not_cacheable(lang: Language) -> Self {
         Self {
-            hashed: Some(2),
-            preprocessed: Some(1),
+            hashed: Some(1 + lang.needs_c_preprocessing() as u64),
+            preprocessed: lang.needs_c_preprocessing().then_some(1),
             compile_requests: Some(1),
             requests_executed: Some(1),
             non_cacheable_compilations: Some(1),
@@ -108,6 +108,45 @@ impl AdditionalStats {
             dist_compiles: Some(self.dist_compiles.unwrap_or(0) + sent),
             ..self
         }
+    }
+}
+
+impl std::ops::Add<AdditionalStats> for AdditionalStats {
+    type Output = AdditionalStats;
+
+    fn add(self, rhs: AdditionalStats) -> Self::Output {
+        let add_u64s = |lhs, rhs| match (lhs, rhs) {
+            (None, None) => None,
+            (Some(lhs), None) => Some(lhs),
+            (None, Some(rhs)) => Some(rhs),
+            (Some(lhs), Some(rhs)) => Some(lhs + rhs),
+        };
+
+        let add_vecs = |lhs: Option<Vec<(CCompilerKind, Language, u64)>>,
+                        rhs: Option<Vec<(CCompilerKind, Language, u64)>>| {
+            let vec = [lhs.unwrap_or_default(), rhs.unwrap_or_default()].concat();
+            if vec.is_empty() { None } else { Some(vec) }
+        };
+
+        let mut lhs = self;
+
+        lhs.cache_writes = add_u64s(lhs.cache_writes, rhs.cache_writes);
+        lhs.hashed = add_u64s(lhs.hashed, rhs.hashed);
+        lhs.preprocessed = add_u64s(lhs.preprocessed, rhs.preprocessed);
+        lhs.compilations = add_u64s(lhs.compilations, rhs.compilations);
+        lhs.compile_requests = add_u64s(lhs.compile_requests, rhs.compile_requests);
+        lhs.non_cacheable_compilations = add_u64s(
+            lhs.non_cacheable_compilations,
+            rhs.non_cacheable_compilations,
+        );
+        lhs.requests_executed = add_u64s(lhs.requests_executed, rhs.requests_executed);
+        lhs.dist_compiles = add_u64s(lhs.dist_compiles, rhs.dist_compiles);
+        lhs.dist_deps_hits = add_u64s(lhs.dist_deps_hits, rhs.dist_deps_hits);
+
+        lhs.cache_hits = add_vecs(lhs.cache_hits, rhs.cache_hits);
+        lhs.cache_misses = add_vecs(lhs.cache_misses, rhs.cache_misses);
+
+        lhs
     }
 }
 

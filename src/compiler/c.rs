@@ -757,25 +757,26 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
             env_vars,
         }) {
             CompilerArguments::Ok(mut args) => {
-                // Canonicalize here so the absolute path to the input is in the
-                // preprocessor output instead of paths relative to `cwd`.
+                // Canonicalize the input path up front for hashing
                 args.input_absolute = cwd.join(&args.input);
-                if args.input_absolute.exists() {
-                    args.input_absolute =
-                        dunce::canonicalize(&args.input_absolute).unwrap_or(args.input_absolute);
-                }
+                args.input_absolute =
+                    dunce::canonicalize(&args.input_absolute).unwrap_or(args.input_absolute);
 
                 // Make input path and arguments relative to basedirs
-                args.input = {
-                    let mut input = vec![args.input_absolute.as_os_str().into()];
-                    if let Err(err) = apply_basedirs_to_args(cwd, input.as_mut_slice(), basedirs) {
-                        return CompilerArguments::CannotCache(
-                            "base dirs",
-                            Some(format!("{err:#}")),
-                        );
-                    }
-                    input.drain(..).next().unwrap().into()
-                };
+                if args.input.is_absolute() {
+                    args.input = {
+                        let mut input = vec![args.input.as_os_str().into()];
+                        if let Err(err) =
+                            apply_basedirs_to_args(cwd, input.as_mut_slice(), basedirs)
+                        {
+                            return CompilerArguments::CannotCache(
+                                "base dirs",
+                                Some(format!("{err:#}")),
+                            );
+                        }
+                        input.drain(..).next().unwrap().into()
+                    };
+                }
 
                 for args in [
                     &mut args.common_args,
@@ -899,7 +900,8 @@ where
         let mut hash_files = vec![];
         let out_pretty = self.parsed_args.output_pretty();
 
-        hash_files.push(cwd.join(&self.parsed_args.input));
+        // hash_files.push(cwd.join(&self.parsed_args.input));
+        hash_files.push(self.parsed_args.input_absolute.clone());
 
         // If the compiler has support for it, the expansion of __DATE__ will change
         // according to the value of SOURCE_DATE_EPOCH. If the compiler doesn't support
@@ -992,7 +994,7 @@ where
                 .with_input_files(&self.parsed_args.extra_hash_files[..])
                 .with_input_name(hashed_input_file_name(
                     self.parsed_args.language,
-                    self.parsed_args.input.as_path(),
+                    self.parsed_args.input_absolute.as_path(),
                 ))
                 .with_plusplus(self.compiler.plusplus())
                 .with_version(CACHE_VERSION)
@@ -1410,9 +1412,9 @@ where
             } else {
                 &GenerateDependenciesArgs {
                     parsed_args: &ParsedArguments {
-                        input: hidden_includes_input
+                        input_absolute: hidden_includes_input
                             .as_deref()
-                            .unwrap_or(parsed_args.input.as_path())
+                            .unwrap_or(parsed_args.input_absolute.as_path())
                             .to_owned(),
                         msvc_show_includes: false,
                         profile_generate: false,
@@ -1423,7 +1425,7 @@ where
                 }
             };
 
-            let input = gen_deps_args.parsed_args.input.as_path();
+            let input = gen_deps_args.parsed_args.input_absolute.as_path();
 
             let (dependencies, duration) = compiler
                 .generate_dependencies(gen_deps_args.clone())
@@ -1834,6 +1836,7 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
         "SDKROOT",
         "TVOS_DEPLOYMENT_TARGET",
         "WATCHOS_DEPLOYMENT_TARGET",
+        crate::dtlto::INPUTS_DIGEST_VAR,
     ]
     .iter()
     .map(OsStr::new)

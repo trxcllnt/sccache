@@ -16,18 +16,34 @@
 //! The server process: starting it, the stats it reports, its logs, and the
 //! errors it reports for bad cache storage configs.
 
-use crate::harness::client::SccacheClient;
-#[cfg(not(target_os = "macos"))]
-use crate::harness::sccache_command;
+use crate::harness::{
+    client::{SccacheClient, make_sccache_client},
+    init_logger,
+};
 use anyhow::{Context, Result};
 use assert_cmd::prelude::*;
+use fs_err as fs;
 #[cfg(any(unix, feature = "gcs", feature = "s3"))]
 use predicates::prelude::*;
 use regex::Regex;
-#[cfg(not(target_os = "macos"))]
-use std::net::TcpListener;
 use std::path::Path;
 use tempfile::TempDir;
+use test_case::test_case;
+#[cfg(not(target_os = "macos"))]
+use {crate::harness::sccache_command, std::net::TcpListener};
+#[cfg(unix)]
+use {
+    crate::harness::{
+        client::with_local_server,
+        compilers::{Compiler, find_compilers, find_dtlto_toolchain},
+        stats::{AdditionalStats, ExpectedStats},
+        write_source,
+    },
+    sccache::{
+        compiler::{CCompilerKind, Language},
+        server::ServerStats,
+    },
+};
 
 #[test]
 // test fails intermittently on macos:
@@ -292,7 +308,7 @@ fn test_clap_output_and_exit_codes() {
 fn command_with_server_conn_failure() -> Result<(tempfile::TempDir, std::process::Command)> {
     let tempdir = tempfile::tempdir()?;
     let config = tempdir.path().join("config");
-    std::fs::write(&config, "")?;
+    fs::write(&config, "")?;
     let client = SccacheClient::new_no_cfg();
 
     let mut command = client.cmd();
@@ -332,6 +348,295 @@ fn test_server_conn_failure_errors() -> Result<()> {
         .assert()
         .failure()
         .stderr(predicate::str::contains("sccache: error"));
+
+    Ok(())
+}
+
+#[test_case(None, "failed to read DTLTO jobs", &[]; "missing_json")]
+#[test_case(Some("not json"), "failed to read DTLTO jobs", &[]; "not_json")]
+#[test_case(Some(r#"{"common": {"args": []}, "jobs": []}"#), "no compiler in DTLTO jobs", &[]; "no_compiler")]
+#[test_case(Some(r#"{"common": {"args": ["cc"]}, "jobs": []}"#), "SCCACHE_DTLTO_JOBS=0", &[("SCCACHE_DTLTO_JOBS", "0")]; "no_threads")]
+fn test_dtlto_bad_jobs(
+    jobs_json: Option<&str>,
+    expected_error: &str,
+    env_vars: &[(&str, &str)],
+) -> Result<()> {
+    init_logger();
+
+    let (tempdir, client) = make_sccache_client();
+    let jobs = tempdir.path().join("jobs.json");
+
+    if let Some(json) = jobs_json {
+        fs::write(&jobs, json)?;
+    }
+
+    let client = client.start();
+
+    client
+        .dtlto(&jobs)
+        .envs(env_vars.iter().copied())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(expected_error));
+
+    Ok(())
+}
+
+/// A `cc` that sccache accepts, since it detects and preprocesses through the
+/// real one, but that exits with 7 when it compiles `fail.c`.
+#[cfg(unix)]
+fn failing_cc(cc: &Compiler, dir: &Path) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let wrapper = dir.join("bin").join("cc");
+    fs::create_dir_all(dir.join("bin"))?;
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+    *" -E "*) ;;
+    *" -M "*) ;;
+    *" -c "*"fail.c"*) exit 7 ;;
+esac
+exec '{}' "$@"
+"#,
+            cc.exe.display()
+        ),
+    )?;
+
+    fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+
+    Ok(wrapper)
+}
+
+/// A failing job fails the command with its exit code, and no job after it
+/// starts.
+#[test]
+#[cfg(unix)]
+fn test_dtlto_failing_job_stops_the_queue() -> Result<()> {
+    let Some(cc) = find_compilers().into_iter().next() else {
+        eprintln!("No compilers found, skipping test");
+        return Ok(());
+    };
+
+    with_local_server(cc.name, |client, cc, dir| {
+        let wrapper = failing_cc(cc, dir)?;
+        let jobs = dir.join("jobs.json");
+
+        fs::write(dir.join("good.c"), "int good;\n")?;
+        fs::write(dir.join("fail.c"), "int fail;\n")?;
+        let jobs_json = |first: &str| {
+            fs::write(
+                &jobs,
+                serde_json::json!({
+                    "common": {"args": [wrapper, "-c"]},
+                    "jobs": [
+                        {"args": [first, "-o", "first.o"]},
+                        {"args": ["good.c", "-o", "second.o"]},
+                        {"args": ["good.c", "-o", "third.o"]},
+                    ],
+                })
+                .to_string(),
+            )?;
+
+            Ok::<_, anyhow::Error>(jobs.as_path())
+        };
+
+        client
+            .dtlto(jobs_json("good.c")?)
+            .current_dir(dir)
+            .env("SCCACHE_DTLTO_JOBS", "1")
+            .assert()
+            .success();
+
+        assert!(dir.join("second.o").exists(), "second.o should exist");
+        assert!(dir.join("third.o").exists(), "third.o should exist");
+
+        fs::remove_file(dir.join("second.o"))?;
+        fs::remove_file(dir.join("third.o"))?;
+
+        client
+            .dtlto(jobs_json("fail.c")?)
+            .current_dir(dir)
+            .env("SCCACHE_DTLTO_JOBS", "1")
+            .assert()
+            .code(7);
+
+        assert!(!dir.join("second.o").exists(), "second.o should not exist");
+        assert!(!dir.join("third.o").exists(), "third.o should not exist");
+
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
+}
+
+/// The files a job lists in `inputs` after its module and index (the modules
+/// it imports from), and the common inputs, are part of the cache key.
+#[test]
+#[cfg(unix)]
+fn test_dtlto_inputs_are_hashed() -> Result<()> {
+    let Some(cc) = find_compilers().into_iter().next() else {
+        eprintln!("No compilers found, skipping test");
+        return Ok(());
+    };
+
+    with_local_server(cc.name, |client, cc, dir| {
+        let wrapper = failing_cc(cc, dir)?;
+        let jobs = dir.join("jobs.json");
+
+        fs::write(dir.join("good.c"), "int good;\n")?;
+        fs::write(dir.join("imported"), "1")?;
+        fs::write(dir.join("profile"), "1")?;
+        fs::write(
+            &jobs,
+            serde_json::json!({
+                "common": {"args": [wrapper, "-c"], "inputs": ["profile"]},
+                "jobs": [{
+                    "args": ["good.c", "-o", "good.o"],
+                    "inputs": ["good.c", "good.c", "imported"],
+                }],
+            })
+            .to_string(),
+        )?;
+
+        let mut stats = ExpectedStats::new(client);
+
+        {
+            client.dtlto(&jobs).current_dir(dir).assert().success();
+            stats.assert_added(AdditionalStats::miss(cc.kind(), Language::C));
+
+            client.dtlto(&jobs).current_dir(dir).assert().success();
+            stats.assert_added(AdditionalStats::hit(cc.kind(), Language::C));
+        }
+
+        {
+            fs::write(dir.join("imported"), "2")?;
+
+            client.dtlto(&jobs).current_dir(dir).assert().success();
+            stats.assert_added(AdditionalStats::miss(cc.kind(), Language::C));
+        }
+
+        {
+            fs::write(dir.join("profile"), "2")?;
+
+            client.dtlto(&jobs).current_dir(dir).assert().success();
+            stats.assert_added(AdditionalStats::miss(cc.kind(), Language::C));
+
+            client.dtlto(&jobs).current_dir(dir).assert().success();
+            stats.assert_added(AdditionalStats::hit(cc.kind(), Language::C));
+        }
+
+        {
+            fs::remove_file(dir.join("imported"))?;
+
+            client
+                .dtlto(&jobs)
+                .current_dir(dir)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("failed to hash the inputs"));
+        }
+
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
+}
+
+/// lld's DTLTO hands the ThinLTO backend jobs to `sccache --dtlto`. The job
+/// for `b` imports from `a`, so changing only `a` has to miss `b` too, even
+/// though `b.o` is the same; and the per-link names lld gives the index files
+/// must not get in the way of hits.
+#[test]
+#[cfg(unix)]
+fn test_thinlto_backend_compiles() -> Result<()> {
+    init_logger();
+
+    let Some((clang, lld)) = find_dtlto_toolchain() else {
+        warn!("No clang with a DTLTO-capable ld.lld found, skipping test");
+        return Ok(());
+    };
+
+    let (tempdir, client) = make_sccache_client();
+    let dir = tempdir.path();
+
+    let client = client.start();
+
+    write_source(dir, "a.c", "int helper(int x) { return x * BODY; }\n");
+    write_source(
+        dir,
+        "b.c",
+        "int helper(int);\nint entry(int x) { return helper(x); }\n",
+    );
+    // DTLTO is ELF and COFF only; -nostdlib -shared needs no target sysroot.
+    let target = format!("--target={}-unknown-linux-gnu", std::env::consts::ARCH);
+
+    // Returns the linked library; the first link of each body misses
+    // everything, so it is what clang itself builds.
+    let link = |body: u32, hits: u64, misses: u64| -> Result<Vec<u8>> {
+        for (src, obj) in [("a.c", "a.o"), ("b.c", "b.o")] {
+            client
+                .command(&clang)
+                .args([&target, "-O2", "-flto=thin", "-c", src, "-o", obj])
+                .arg(format!("-DBODY={body}"))
+                .current_dir(dir)
+                .assert()
+                .success();
+        }
+
+        client.zero_stats();
+
+        let mut stats = ExpectedStats::new(&client);
+
+        client
+            .command(&clang)
+            .args([&target, "-O2", "-flto=thin", "-nostdlib", "-shared"])
+            .arg(format!("--ld-path={}", lld.display()))
+            .args(["b.o", "a.o", "-o", "lib.so"])
+            .arg(format!("-fthinlto-distributor={}", client.path.display()))
+            .arg("-Xthinlto-distributor=--dtlto")
+            .current_dir(dir)
+            .assert()
+            .success();
+
+        if hits > 0 {
+            stats.assert_added(
+                (0..hits)
+                    .map(|_| AdditionalStats::hit(CCompilerKind::Clang, Language::LlvmIr))
+                    .fold(AdditionalStats::default(), |a, b| a + b),
+            );
+        }
+
+        if misses > 0 {
+            stats.assert_added(
+                (0..misses)
+                    .map(|_| AdditionalStats::miss(CCompilerKind::Clang, Language::LlvmIr))
+                    .fold(AdditionalStats::default(), |a, b| a + b),
+            );
+        }
+
+        let stats = client.stats()?;
+
+        assert_eq!(
+            ServerStats {
+                cache_read_errors: 0,
+                cache_write_errors: 0,
+                compile_fails: 0,
+                non_cacheable_compilations: 0,
+                ..stats.clone()
+            },
+            stats
+        );
+
+        Ok(fs::read(dir.join("lib.so"))?)
+    };
+
+    let built_3 = link(3, 0, 2)?;
+    assert_eq!(built_3, link(3, 2, 0)?);
+
+    let built_5 = link(5, 0, 2)?;
+    assert_ne!(built_3, built_5);
+    assert_eq!(built_3, link(3, 2, 0)?);
 
     Ok(())
 }

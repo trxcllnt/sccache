@@ -20,6 +20,7 @@ use sccache::{
     util::BASE64_URL_SAFE_ENGINE,
 };
 use serde_json::json;
+use serial_test::serial;
 use std::{
     env,
     ffi::OsString,
@@ -436,6 +437,7 @@ async fn scheduler_foreground_reports_startup_errors(
 
 #[test_case(StatusCode::SERVICE_UNAVAILABLE, "Failed to create a checker for valid JWTs", "Could not retrieve JWKs, HTTP error: 503" ; "service_unavailable")]
 #[test_case(StatusCode::OK, "Scheduler did not shutdown gracefully", "Axum server error" ; "ok")]
+#[serial]
 #[tokio::test]
 async fn scheduler_daemon_startup_errors_reach_launcher(
     status: StatusCode,
@@ -457,6 +459,7 @@ async fn scheduler_daemon_startup_errors_reach_launcher(
 
 #[test_case(false ; "stdio open")]
 #[test_case(true ; "stdio closed")]
+#[serial]
 #[tokio::test]
 async fn scheduler_daemon_waits_for_jwks_and_serves_authenticated_requests(
     closed_stdio: bool,
