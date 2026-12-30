@@ -12,6 +12,7 @@ use fs_err as fs;
 use sccache::{
     compiler::SourceFileDeps,
     config::{self, CacheType, ClientConfig},
+    lru_disk_cache::CACHEDIR_TAG_FILE_NAME,
     server::{ServerInfo, ServerStats},
 };
 use std::{
@@ -290,7 +291,7 @@ impl SccacheClient {
             .into_iter()
             .filter_map(|e| {
                 e.ok()
-                    .filter(|e| e.file_type().is_file())
+                    .filter(|e| e.file_type().is_file() && e.file_name() != CACHEDIR_TAG_FILE_NAME)
                     .map(|e| e.into_path())
             })
             .collect::<Vec<_>>();
@@ -331,8 +332,11 @@ impl SccacheClient {
 
         walkdir::WalkDir::new(disk_cache.dir.as_path())
             .into_iter()
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_type().is_file().then_some(e.into_path()))
+            .filter_map(|e| {
+                e.ok()
+                    .filter(|e| e.file_type().is_file() && e.file_name() != CACHEDIR_TAG_FILE_NAME)
+                    .map(|e| e.into_path())
+            })
             .filter_map(|p| deps_cache_entry(&p).map(|e| (p, e)))
             .map(|(path, deps)| {
                 let dep_key = path
