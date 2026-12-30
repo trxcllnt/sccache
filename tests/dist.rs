@@ -372,7 +372,7 @@ async fn test_dist_cpp_toolchain(message_broker: &str) -> Result<()> {
     for i in 0..2 {
         let client = dist_client(&system, 0)?;
 
-        let tc_dir = client.clear_toolchains_cache()?;
+        client.clear_toolchain_cache()?;
 
         cc_compile(&client, system.test_dir()).await?;
 
@@ -382,9 +382,9 @@ async fn test_dist_cpp_toolchain(message_broker: &str) -> Result<()> {
 
         // Ensure the client doesn't package the toolchain again the 2nd time
         if i == 0 {
-            assert_eq!(std::fs::read_dir(tc_dir).map(|dir| dir.count())?, 1);
+            assert_eq!(client.toolchain_cache_entries().count(), 1);
         } else {
-            assert_eq!(std::fs::read_dir(tc_dir).map(|dir| dir.count())?, 0);
+            assert_eq!(client.toolchain_cache_entries().count(), 0);
         }
     }
 
@@ -560,7 +560,7 @@ async fn test_dist_cpp_preprocesspr_cache_bug_2173(message_broker: &str) -> Resu
         &system, 10_000_000, // enough for one tiny object file
     )?;
 
-    let _ = client.clear_disk_cache()?;
+    client.clear_disk_cache()?;
 
     cc_compile(&client, system.test_dir()).await?;
 
@@ -677,7 +677,7 @@ async fn test_dist_cuda_compiles(
         &system, 10_000_000, // enough for one tiny object file
     )?;
 
-    let _ = client.clear_disk_cache()?;
+    client.clear_disk_cache()?;
 
     // nvcc distributes each of the compilations it runs for its steps
     let expected = DistStats {

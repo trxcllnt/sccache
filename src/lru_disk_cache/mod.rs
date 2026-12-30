@@ -115,7 +115,7 @@ pub async fn remove_entry_from_disk_async<P: AsRef<Path>>(path: P) -> Result<()>
 
 /// Return an iterator of `(path, size)` of entries under `path` sorted by ascending last-modified
 /// time, such that the oldest modified entry is returned first.
-fn get_all_entries<P: AsRef<Path>>(path: P) -> Box<dyn Iterator<Item = (PathBuf, u64)>> {
+pub fn get_all_entries<P: AsRef<Path>>(path: P) -> Box<dyn Iterator<Item = (PathBuf, u64)>> {
     let mut entries: Vec<_> = WalkDir::new(path.as_ref())
         // min 1/max 3 because:
         //   <path>/a/b/abcdef
@@ -129,15 +129,15 @@ fn get_all_entries<P: AsRef<Path>>(path: P) -> Box<dyn Iterator<Item = (PathBuf,
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             if e.depth() == 3
-                || e.file_type().is_file()
                 || e.file_name().starts_with(TEMPFILE_PREFIX)
+                || (e.file_type().is_file() && e.file_name() != CACHEDIR_TAG_FILE_NAME)
             {
                 Some(e)
             } else {
                 None
             }
         })
-        .filter_map(|e| e.metadata().ok().map(|m| (e.path().to_owned(), m)))
+        .filter_map(|e| e.metadata().ok().map(|m| (e.into_path(), m)))
         .filter_map(|(path, meta)| {
             meta.modified()
                 .ok()
@@ -316,10 +316,6 @@ impl LruDiskCache {
                 remove_entry_from_disk(&path).unwrap_or_else(|e| {
                     error!("LruDiskCache: Error removing temporary entry {path:?}:\n{e:?}");
                 });
-            } else if name == CACHEDIR_TAG_FILE_NAME {
-                // Not a cache entry: eviction would delete it, and the size
-                // limit would too.
-                continue;
             } else if !self.can_store(size) {
                 warn!(
                     "LruDiskCache: Deleting entry that is too large for the cache at max_size={size}b: {path:?}"

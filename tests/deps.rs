@@ -33,11 +33,9 @@ use std::{ffi::OsString, path::Path};
 
 /// A dist client has a second dependencies cache entry for each local one,
 /// listing the files a build server needs, with a result for each object.
-fn assert_num_deps_cache_entries_and_results<
-    I: IntoIterator<Item = (OsString, SourceFileDeps)> + Clone,
->(
+fn assert_num_deps_cache_entries_and_results(
     dist: bool,
-    entries: I,
+    entries: &[(OsString, SourceFileDeps)],
     exp_num_entries: usize,
     exp_num_results: &[usize],
 ) {
@@ -50,12 +48,12 @@ fn assert_num_deps_cache_entries_and_results<
         (exp_num_entries, exp_num_results.to_vec())
     };
     // Assert the number of deps cache entries matches the expected number of entries
-    assert_eq!(exp_num_entries, entries.clone().into_iter().count());
+    assert_eq!(exp_num_entries, entries.len());
     // Assert the deps cache entry now has the expected number of results
     assert_eq!(
         exp_num_results,
         entries
-            .into_iter()
+            .iter()
             .map(|(_, e)| e.iter().count())
             .sorted()
             .collect::<Vec<_>>()
@@ -333,9 +331,9 @@ int main(int argc, char** argv) {{
         })?;
 
         // Assert the number of deps cache entries is still 0
-        assert_eq!(
-            0,
-            client.dependencies_cache_entries().into_iter().count() as u64
+        assert!(
+            client.dependencies_cache_entries().is_empty(),
+            "dependencies cache should be empty"
         );
     }
 
@@ -373,7 +371,7 @@ void a() { printf("time: %s", __TIME__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 0
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 0, &[]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 0, &[]);
 
         // Wait 2s and compile again to ensure deps cache miss
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -382,7 +380,7 @@ void a() { printf("time: %s", __TIME__); }
 
         entries_b = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 0
-        assert_num_deps_cache_entries_and_results(dist, entries_b.clone(), 0, &[]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_b, 0, &[]);
     }
 
     // Test time macro used in dependency of a dependency
@@ -413,7 +411,7 @@ void b() { printf("time: %s", __TIME__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 0
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 0, &[]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 0, &[]);
 
         // Wait 2s and compile again to ensure deps cache miss
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -422,7 +420,7 @@ void b() { printf("time: %s", __TIME__); }
 
         entries_b = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 0
-        assert_num_deps_cache_entries_and_results(dist, entries_b.clone(), 0, &[]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_b, 0, &[]);
     }
 
     // Test removing __TIME__ macro from dependency B
@@ -435,7 +433,7 @@ void b() { printf("time: %s", __TIME__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is 1 (with 1 result)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 1, &[1]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 1, &[1]);
         // // Verify the new deps cache entry result is at the back of the LRU
         // assert_deps_cache_entries_result_orders_changed(dist, entries_b.clone(), entries_a.clone());
 
@@ -446,7 +444,7 @@ void b() { printf("time: %s", __TIME__); }
 
         entries_b = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 1 (with 1 result)
-        assert_num_deps_cache_entries_and_results(dist, entries_b.clone(), 1, &[1]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_b, 1, &[1]);
         // Verify the deps cache entry results are in the same order
         assert_deps_cache_entries_are_identical(entries_b.clone(), entries_a.clone());
     }
@@ -538,7 +536,7 @@ int main(int argc, char** argv) {{
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is now 1 (with 1 result)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 1, &[1]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 1, &[1]);
 
         // Compile again to ensure deps cache hit
         compile_and_verify(
@@ -566,7 +564,7 @@ int main(int argc, char** argv) {{
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is now 2 (with 1 result each)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 2, &[1, 1]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 2, &[1, 1]);
 
         // Compile "tomorrow" again to ensure deps cache hit
         compile_and_verify(
@@ -621,7 +619,7 @@ void a() { printf("date: %s", __DATE__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is now 3 (with 1 result each)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 1]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 1]);
 
         // Compile again to ensure deps cache hit
         compile_and_verify(
@@ -651,7 +649,7 @@ void a() { printf("date: %s", __DATE__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 2] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 2]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 2]);
 
         // Compile "tomorrow" again to ensure deps cache hit
         compile_and_verify(
@@ -703,7 +701,7 @@ void b() { printf("date: %s", __DATE__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 3] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 3]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 3]);
 
         // Compile "today" again to ensure deps cache hit
         compile_and_verify(
@@ -731,7 +729,7 @@ void b() { printf("date: %s", __DATE__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 4] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 4]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 4]);
 
         // Compile "today" again to ensure deps cache hit
         compile_and_verify(
@@ -745,19 +743,19 @@ void b() { printf("date: %s", __DATE__); }
 
         entries_b = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 4] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_b.clone(), 3, &[1, 1, 4]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_b, 3, &[1, 1, 4]);
         // Verify the new deps cache entry result is at the back of the LRU
         assert_deps_cache_entries_result_orders_changed(
             dist,
             entries_a
-                .clone()
-                .into_iter()
+                .iter()
                 .filter(|(_, e)| e.iter().count() > 1)
+                .cloned()
                 .collect::<Vec<_>>(),
             entries_b
-                .clone()
-                .into_iter()
+                .iter()
                 .filter(|(_, e)| e.iter().count() > 1)
+                .cloned()
                 .collect::<Vec<_>>(),
         );
 
@@ -773,19 +771,19 @@ void b() { printf("date: %s", __DATE__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 4] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 4]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 4]);
         // Verify the new deps cache entry result is at the back of the LRU
         assert_deps_cache_entries_result_orders_changed(
             dist,
             entries_b
-                .clone()
-                .into_iter()
+                .iter()
                 .filter(|(_, e)| e.iter().count() > 1)
+                .cloned()
                 .collect::<Vec<_>>(),
             entries_a
-                .clone()
-                .into_iter()
+                .iter()
                 .filter(|(_, e)| e.iter().count() > 1)
+                .cloned()
                 .collect::<Vec<_>>(),
         );
     }
@@ -807,7 +805,7 @@ void b() { printf("date: %s", __DATE__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 5] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 5]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 5]);
 
         // Compile "today" again to ensure deps cache hit
         compile_and_verify(
@@ -903,7 +901,7 @@ int main(int argc, char** argv) {{
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is now 1 (with 1 result)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 1, &[1]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 1, &[1]);
 
         // Compile again to ensure deps cache hit
         compile_and_verify(AdditionalStats::hit(kind, lang))?;
@@ -932,7 +930,7 @@ int main(int argc, char** argv) {{
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is now 2 (with 1 result each)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 2, &[1, 1]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 2, &[1, 1]);
 
         // Compile again to ensure deps cache hit
         compile_and_verify(AdditionalStats::hit(kind, lang))?;
@@ -975,7 +973,7 @@ void a() { printf("timestamp: %s", __TIMESTAMP__); }
 
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is now 3 (with 1 result each)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 1]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 1]);
 
         // Compile again to ensure deps cache hit
         compile_and_verify(AdditionalStats::hit(kind, lang))?;
@@ -1005,7 +1003,7 @@ void a() { printf("timestamp: %s", __TIMESTAMP__); }
         // Assert the number of deps cache entries is still 3
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 2] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 2]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 2]);
 
         // Compile again to ensure deps cache hit
         compile_and_verify(AdditionalStats::hit(kind, lang))?;
@@ -1047,7 +1045,7 @@ void b() { printf("timestamp: %s", __TIMESTAMP__); }
         // Assert the number of deps cache entries is still 3
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 3] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 3]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 3]);
 
         // Compile again to ensure deps cache hit
         compile_and_verify(AdditionalStats::hit(kind, lang))?;
@@ -1077,7 +1075,7 @@ void b() { printf("timestamp: %s", __TIMESTAMP__); }
         // Assert the number of deps cache entries is still 3
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 4] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 4]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 4]);
 
         // Compile again to ensure deps cache hit
         compile_and_verify(AdditionalStats::hit(kind, lang))?;
@@ -1099,19 +1097,19 @@ void b() { printf("timestamp: %s", __TIMESTAMP__); }
 
             entries_a = client.dependencies_cache_entries();
             // Verify the number of deps cache entries is still 3 (with [1, 1, 4] results)
-            assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 4]);
+            assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 4]);
             // Verify the new deps cache entry result is at the back of the LRU
             assert_deps_cache_entries_result_orders_changed(
                 dist,
                 entries_b
-                    .clone()
-                    .into_iter()
+                    .iter()
                     .filter(|(_, e)| e.iter().count() > 1)
+                    .cloned()
                     .collect::<Vec<_>>(),
                 entries_a
-                    .clone()
-                    .into_iter()
+                    .iter()
                     .filter(|(_, e)| e.iter().count() > 1)
+                    .cloned()
                     .collect::<Vec<_>>(),
             );
         }
@@ -1130,7 +1128,7 @@ void b() { printf("timestamp: %s", __TIMESTAMP__); }
         // Assert the number of deps cache entries is still 3
         entries_a = client.dependencies_cache_entries();
         // Verify the number of deps cache entries is still 3 (with [1, 1, 5] results)
-        assert_num_deps_cache_entries_and_results(dist, entries_a.clone(), 3, &[1, 1, 5]);
+        assert_num_deps_cache_entries_and_results(dist, &entries_a, 3, &[1, 1, 5]);
 
         // Compile again to ensure deps cache hit
         compile_and_verify(AdditionalStats::hit(kind, lang))?;

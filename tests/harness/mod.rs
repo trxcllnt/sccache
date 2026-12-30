@@ -145,6 +145,9 @@ pub fn prune_command(mut cmd: Command) -> Command {
             cmd.env_remove(var);
         }
     }
+
+    cmd.env_remove("RUSTC_WRAPPER");
+
     cmd
 }
 

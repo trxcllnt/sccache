@@ -12,13 +12,12 @@ use fs_err as fs;
 use sccache::{
     compiler::SourceFileDeps,
     config::{self, CacheType, ClientConfig},
-    lru_disk_cache::CACHEDIR_TAG_FILE_NAME,
+    errors::*,
     server::{ServerInfo, ServerStats},
 };
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str,
@@ -211,7 +210,7 @@ impl SccacheClient {
         cmd
     }
 
-    pub fn info(&self) -> sccache::errors::Result<ServerInfo> {
+    pub fn info(&self) -> Result<ServerInfo> {
         self.cmd()
             .args(["--show-stats", "--stats-format=json"])
             .output()
@@ -223,7 +222,7 @@ impl SccacheClient {
             })
     }
 
-    pub fn stats(&self) -> sccache::errors::Result<ServerStats> {
+    pub fn stats(&self) -> Result<ServerStats> {
         self.info().map(|info| info.stats)
     }
 
@@ -238,116 +237,81 @@ impl SccacheClient {
         );
     }
 
-    pub fn config(&self) -> ClientConfig {
+    pub fn config(&self) -> Option<ClientConfig> {
         ClientConfig::load_from_envs(
             self.envvars
                 .iter()
                 .map(|(k, v)| (k.as_os_str(), v.as_os_str())),
         )
-        .unwrap_or_default()
+        .ok()
     }
 
     /// Whether the server sends compilations to a dist scheduler.
     pub fn is_dist(&self) -> bool {
-        self.config().dist.url.is_some()
+        self.config().and_then(|config| config.dist.url).is_some()
     }
 
-    pub fn compilations_cache(&self) -> config::cache::Disk {
-        self.config()
-            .cache
-            .configs
-            .iter()
-            .find_map(|(_, c)| match c {
+    pub fn disk_cache(&self) -> Option<config::cache::Disk> {
+        self.config().and_then(|config| {
+            config.cache.configs.iter().find_map(|(_, c)| match c {
                 CacheType::Disk(c) => Some(c.clone()),
                 _ => None,
             })
-            .unwrap_or_default()
+        })
     }
 
-    pub fn clear_disk_cache(&self) -> sccache::errors::Result<PathBuf> {
-        let disk_cache = self.compilations_cache();
-        let disk_cache_dir = disk_cache.dir;
-        println!("clear_disk_cache '{}'", disk_cache_dir.display());
-        for path in "0123456789abcdef"
-            .chars()
-            .map(|c| disk_cache_dir.join(String::from(c)))
-        {
-            if path.is_dir() {
-                println!("rmdir: {path:?}");
-                fs::remove_dir_all(path)?;
-            }
-        }
-
-        Ok(disk_cache_dir)
+    pub fn toolchain_cache(&self) -> Option<PathBuf> {
+        self.config()
+            .map(|config| config.dist.cache_dir.join("client").join("tc"))
+            .filter(|cache_dir| cache_dir.exists())
     }
 
-    pub fn clear_compilations_cache(&self) -> sccache::errors::Result<PathBuf> {
-        let disk_cache = self.compilations_cache();
-        let disk_cache_dir = disk_cache.dir;
-        println!("clear_compilations_cache: '{}'", disk_cache_dir.display());
-
-        let paths = walkdir::WalkDir::new(&disk_cache_dir)
-            .contents_first(true)
-            .into_iter()
-            .filter_map(|e| {
-                e.ok()
-                    .filter(|e| e.file_type().is_file() && e.file_name() != CACHEDIR_TAG_FILE_NAME)
-                    .map(|e| e.into_path())
-            })
-            .collect::<Vec<_>>();
-
-        println!("paths: {paths:?}");
-
-        for p in paths {
-            if deps_cache_entry(&p).is_none() {
-                println!("removing objs cache entry '{}'", p.display());
-                fs::remove_file(p)?;
-            }
-        }
-
-        Ok(disk_cache_dir)
+    pub fn clear_disk_cache(&self) -> Result<()> {
+        self.remove_disk_cache_entries(|_| true)
     }
 
-    pub fn clear_toolchains_cache(&self) -> sccache::errors::Result<PathBuf> {
-        let dist_config = self.config().dist;
-        let tc_dir = dist_config.cache_dir.join("client").join("tc");
-        println!("clear_toolchains_cache: {tc_dir:?}");
-        if tc_dir.exists() {
-            for entry in std::fs::read_dir(&tc_dir)? {
-                let path = entry?.path();
-                if fs::symlink_metadata(&path)?.is_dir() {
-                    fs::remove_dir_all(&path)?;
-                } else {
-                    fs::remove_file(&path)?;
-                }
-            }
-        }
-        Ok(tc_dir.clone())
+    pub fn clear_compilations_cache(&self) -> Result<()> {
+        self.remove_disk_cache_entries(|p| deps_cache_entry(p).is_none())
     }
 
-    pub fn dependencies_cache_entries(
-        &self,
-    ) -> impl Clone + IntoIterator<Item = (OsString, SourceFileDeps)> {
-        let disk_cache = self.compilations_cache();
+    pub fn clear_dependencies_cache(&self) -> Result<()> {
+        self.remove_disk_cache_entries(|p| deps_cache_entry(p).is_some())
+    }
 
-        walkdir::WalkDir::new(disk_cache.dir.as_path())
-            .into_iter()
-            .filter_map(|e| {
-                e.ok()
-                    .filter(|e| e.file_type().is_file() && e.file_name() != CACHEDIR_TAG_FILE_NAME)
-                    .map(|e| e.into_path())
-            })
-            .filter_map(|p| deps_cache_entry(&p).map(|e| (p, e)))
-            .map(|(path, deps)| {
-                let dep_key = path
-                    .components()
-                    .next_back()
-                    .unwrap()
-                    .as_os_str()
-                    .to_owned();
-                (dep_key, deps)
+    pub fn clear_toolchain_cache(&self) -> Result<()> {
+        self.toolchain_cache_entries()
+            .try_for_each(remove_cache_entry_and_dirs)
+    }
+
+    pub fn disk_cache_entries(&self) -> impl Iterator<Item = PathBuf> {
+        self.disk_cache().into_iter().flat_map(|disk_cache| {
+            sccache::lru_disk_cache::get_all_entries(disk_cache.dir).map(|(path, _)| path)
+        })
+    }
+
+    pub fn dependencies_cache_entries(&self) -> Vec<(OsString, SourceFileDeps)> {
+        self.disk_cache_entries()
+            .filter_map(|path| {
+                Some((
+                    path.components().next_back()?.as_os_str().to_owned(),
+                    deps_cache_entry(&path)?,
+                ))
             })
             .collect::<Vec<_>>()
+    }
+
+    pub fn toolchain_cache_entries(&self) -> impl Iterator<Item = PathBuf> {
+        self.toolchain_cache()
+            .into_iter()
+            .flat_map(|toolchains_dir| {
+                sccache::lru_disk_cache::get_all_entries(toolchains_dir).map(|(path, _)| path)
+            })
+    }
+
+    fn remove_disk_cache_entries<F: Fn(&Path) -> bool>(&self, selector: F) -> Result<()> {
+        self.disk_cache_entries()
+            .filter(|p| selector(p))
+            .try_for_each(remove_cache_entry_and_dirs)
     }
 }
 
@@ -357,16 +321,24 @@ impl Drop for SccacheClient {
     }
 }
 
-fn deps_cache_entry<P: AsRef<Path>>(p: P) -> Option<SourceFileDeps> {
-    let mut b = vec![];
-
-    let Ok(mut f) = fs::File::open(p.as_ref()) else {
-        return None;
-    };
-
-    if f.read_to_end(&mut b).is_err() {
-        return None;
+fn remove_cache_entry_and_dirs<P: AsRef<Path>>(path: P) -> Result<()> {
+    println!("removing cache entry '{}'", path.as_ref().display());
+    fs::remove_file(path.as_ref())?;
+    let mut parent = path.as_ref().parent();
+    for _ in 0..2 {
+        if let Some(path) = parent
+            && fs::read_dir(path)?.count() == 0
+        {
+            println!("removing cache dir '{}'", path.display());
+            fs::remove_dir(path)?;
+            parent = path.parent();
+            continue;
+        }
+        break;
     }
+    Ok(())
+}
 
-    SourceFileDeps::from_buffer(b.into()).ok()
+fn deps_cache_entry<P: AsRef<Path>>(p: P) -> Option<SourceFileDeps> {
+    SourceFileDeps::from_buffer(fs::read(p).ok()?.into()).ok()
 }

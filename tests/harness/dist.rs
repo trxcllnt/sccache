@@ -1,9 +1,7 @@
-use crate::harness::sccache_debug_filters;
-
-use super::{
+use crate::harness::{
     TC_CACHE_SIZE, TestDir, check_output,
     client::{SccacheClient, sccache_client_cfg},
-    write_json_cfg,
+    sccache_debug_filters, write_json_cfg,
 };
 use bytes::Buf;
 use fs_err as fs;
@@ -28,6 +26,7 @@ use sccache::{
     },
     dist::{SchedulerStatus, http::urls::scheduler_status as scheduler_status_url},
     errors::*,
+    lru_disk_cache::CACHEDIR_TAG_FILE_NAME,
 };
 use std::{
     collections::HashMap,
@@ -135,12 +134,16 @@ fn sccache_server_cfg(message_broker: &MessageBroker) -> ServerConfig {
 
 static DIST_SYSTEM_GLOBALS: OnceLock<Mutex<Option<Arc<DistSystemGlobals>>>> = OnceLock::new();
 
+type GlobalsStartedFut = futures::future::Shared<
+    Pin<Box<dyn Future<Output = std::result::Result<(), Arc<anyhow::Error>>> + Send>>,
+>;
+
 pub struct DistSystemGlobals {
     dropped_handles_count: AtomicU64,
     message_brokers: Mutex<Vec<DistHandle>>,
     teardown_failures: Mutex<HashMap<(u64, String), std::process::Output>>,
     teardown_successes: Mutex<HashMap<(u64, String), std::process::Output>>,
-    started: futures::future::Shared<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    started: GlobalsStartedFut,
 }
 
 impl DistSystemGlobals {
@@ -214,18 +217,19 @@ impl DistSystemGlobals {
             message_brokers: Mutex::new(vec![rabbitmq, redis]),
             teardown_failures: Mutex::new(HashMap::new()),
             teardown_successes: Mutex::new(HashMap::new()),
-            started: async {
-                futures::future::join(rabbitmq_started, redis_started).await;
-            }
-            .boxed()
-            .shared(),
+            started: async { tokio::try_join!(rabbitmq_started, redis_started).map(|_| ()) }
+                .boxed()
+                .shared(),
         })
     }
 
     fn add_message_broker(
         message_broker: &str,
         success_string: &str,
-    ) -> (DistHandle, impl Future<Output = ()>) {
+    ) -> (
+        DistHandle,
+        impl Future<Output = std::result::Result<(), Arc<anyhow::Error>>>,
+    ) {
         let container_name = name_with_uuid(message_broker);
         let message_broker = DistMessageBroker::new(message_broker);
 
@@ -287,6 +291,11 @@ impl DistSystemGlobals {
                     res = stdout => res,
                 } {
                     eprintln!("failure: {err:?}");
+                    Err(Arc::new(err))
+                } else {
+                    tokio::time::sleep(tokio_retry2::strategy::jitter(Duration::from_secs(1)))
+                        .await;
+                    Ok(())
                 }
             },
         )
@@ -853,7 +862,11 @@ impl DistSystemBuilder {
     }
 
     pub async fn build(&mut self) -> Result<DistSystem> {
-        self.globals.started.clone().await;
+        self.globals
+            .started
+            .clone()
+            .await
+            .map_err(|err| anyhow!(err))?;
         let name = &self.dist_system_name;
         let mut system = DistSystem::new(
             name,
