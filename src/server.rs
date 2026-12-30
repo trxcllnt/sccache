@@ -2204,7 +2204,7 @@ impl std::ops::AddAssign for PerLanguageCount {
 }
 
 /// Statistics about the server.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct ServerStats {
     /// The count of currently active compile requests.
     pub active_compilations: u64,
@@ -2343,46 +2343,6 @@ pub enum DistInfo {
     NotConnected(Option<config::utils::HTTPUrl>, String),
     #[cfg(feature = "dist-client")]
     SchedulerStatus(Option<config::utils::HTTPUrl>, dist::SchedulerStatus),
-}
-
-impl Default for ServerStats {
-    fn default() -> ServerStats {
-        ServerStats {
-            active_compilations: u64::default(),
-            queued_compilations: u64::default(),
-            pending_compilations: u64::default(),
-            pending_cache_lookups: u64::default(),
-            uploading_compilations: u64::default(),
-            compile_requests: u64::default(),
-            compile_request_errors: PerLanguageCount::new(),
-            requests_unsupported_compiler: u64::default(),
-            requests_not_compile: u64::default(),
-            requests_not_cacheable: u64::default(),
-            requests_executed: u64::default(),
-            cache_hits: PerLanguageCount::new(),
-            cache_misses: PerLanguageCount::new(),
-            cache_timeouts: u64::default(),
-            cache_read_errors: u64::default(),
-            non_cacheable_compilations: u64::default(),
-            forced_recaches: u64::default(),
-            cache_write_errors: u64::default(),
-            cache_writes: u64::default(),
-            cache_write_duration: Duration::default(),
-            preprocessor_duration: Duration::default(),
-            cache_read_hit_duration: Duration::default(),
-            hashed: u64::default(),
-            preprocessed: u64::default(),
-            compilations: u64::default(),
-            hasher_duration: Duration::default(),
-            compiler_write_duration: Duration::default(),
-            compile_fails: u64::default(),
-            not_cached: HashMap::new(),
-            dist_compiles: HashMap::new(),
-            dist_errors: u64::default(),
-            fatal_errors: PerLanguageCount::new(),
-            cache_multi_level: None,
-        }
-    }
 }
 
 pub trait ServerStatsWriter {
